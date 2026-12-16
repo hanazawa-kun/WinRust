@@ -204,13 +204,11 @@ fn style_list_with_font(list: HWND, body: isize) {
     }
 }
 
-pub const ROW_H: i32 = 36;
-
-/// Details rows get ROW_H tall through an empty 1 px wide state image list (a row is as tall as its tallest image).
+/// Details rows get the row height of the settings (compact / normal / comfortable) tall through an empty 1 px wide state image list (a row is as tall as its tallest image).
 /// Off for the thumbnail view, where a state image would take room next to every thumbnail.
 pub fn row_height(list: HWND, on: bool) {
     unsafe {
-        let il = if on { ImageList_Create(1, sc(ROW_H), ILC_COLOR32, 1, 1) as isize } else { 0 };
+        let il = if on { ImageList_Create(1, sc(crate::settings::row_height()), ILC_COLOR32, 1, 1) as isize } else { 0 };
         let old = SendMessageW(list, LVM_SETIMAGELIST, LVSIL_STATE as usize, il);
         if old != 0 { ImageList_Destroy(old as _); }
     }
@@ -397,6 +395,12 @@ unsafe fn redraw_row(list: HWND, i: isize) {
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    // Ctrl + wheel over the thumbnails resizes them (MK_CONTROL = 8), like Explorer
+    if m == WM_MOUSEWHEEL && wp & 0x0008 != 0 && ST.with(|c| c.try_borrow().is_ok_and(|s| s.thumbs && !this_pc(&s.dir))) {
+        let delta = ((wp >> 16) & 0xFFFF) as i16;
+        PostMessageW(GetParent(h), WM_UI, 45, if delta > 0 { 1 } else { -1 });
+        return 0;
+    }
     if m == WM_MOUSEMOVE {
         // hover row for list_draw
         let mut ht: LVHITTESTINFO = std::mem::zeroed();
@@ -772,6 +776,12 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_MOUSELEAVE => {
             HOT.set(NONE);
             InvalidateRect(h, ptr::null(), 0);
+        }
+        WM_RBUTTONUP => {
+            // a tab (or its close button): its menu
+            let k = hit(&layout_now(), x, y);
+            let tab = if (CLOSE..CRUMB).contains(&k) { Some(k - CLOSE) } else if (TAB..CLOSE).contains(&k) { Some(k - TAB) } else { None };
+            if let Some(i) = tab { PostMessageW(GetParent(h), WM_UI, 40, i as isize); }
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             let l = layout_now();

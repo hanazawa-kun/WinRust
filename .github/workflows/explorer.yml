@@ -1,0 +1,12 @@
+name: build-explorer
+on: workflow_dispatch
+jobs:
+  b:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release -p rust-explorer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-explorer
+          path: target/release/rust-explorer.exe

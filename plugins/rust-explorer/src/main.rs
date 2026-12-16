@@ -31,6 +31,7 @@ mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod pins;
+mod settings; // thumbnail size, label lines, row height, restore-last-session; the saved tabs
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 mod desk_icons; // high-DPI shell icons (SHIL_EXTRALARGE / SHIL_JUMBO) and drag ghost bitmaps
 mod desk_alpha; // unified 32-bit ARGB dirty-rect desktop compositor (live wallpapers + static)
@@ -153,10 +154,19 @@ fn desk_bottom() -> i32 {
     let bar_up = unsafe { !FindWindowW(w("topbar").as_ptr(), ptr::null()).is_null() };
     if bar_up && winrust_common::style::style() == winrust_common::style::Style::Dock { ui::sc(52) } else { ui::sc(8) }
 }
-const THUMB: i32 = 96;
-const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<(era, row, HBITMAP)>
+/// Edge of a thumbnail in px (View menu, Ctrl + wheel, Settings).
+fn thumb() -> i32 { settings::thumb_size() }
+const WM_THUMB: u32 = WM_APP + 2; // worker -> UI: wp = Box<ThumbDone>
+/// What a thumbnail worker hands back. `bmp` is an HBITMAP the UI thread deletes (0: no picture could be made).
+struct ThumbDone { era: u32, row: usize, path: PathBuf, time: u64, size: u64, edge: i32, bmp: isize }
 static GEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0); // bumped on every new listing; stale thumbnails are dropped
-static TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf)>> = std::sync::OnceLock::new();
+thread_local! {
+    /// Thumbnails already made: path -> (image-list index, write time, size). It outlives the folder, so coming back to a
+    /// folder or a tab shows its pictures at once instead of asking the shell again.
+    static THUMB_CACHE: RefCell<std::collections::HashMap<PathBuf, (i32, u64, u64)>> = RefCell::new(std::collections::HashMap::new());
+    /// Where each folder was scrolled to when it was left (the top row of the details view).
+    static TOPS: RefCell<std::collections::HashMap<PathBuf, usize>> = RefCell::new(std::collections::HashMap::new());
+}
 const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LABEL_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0); // the rename box (only one exists at a time)
@@ -419,6 +429,7 @@ const MENU_TERM: u32 = 0x9006;
 const MENU_CODE: u32 = 0x9007;
 const MENU_CMD_ADMIN: u32 = 0x9008;
 const MENU_PS_ADMIN: u32 = 0x9009;
+const MENU_NEWTAB: u32 = 0x900A; // "Open in New Tab", always the topmost entry of a folder's menu
 
 /// True while the window shows the inside of a .zip: read-only, its rows are no files on disk.
 fn in_zip() -> bool { zipx::split_zip(&cur_dir()).is_some() }
@@ -605,9 +616,15 @@ fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT>) {
     if paths.len() == 1 { extra.push((MENU_RENAME, t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"))); }
     let pin = match paths { [path] => ui::pin_action(path), _ => None };
     if let Some(action) = pin { extra.push((MENU_PIN, action.label())); }
-    let extra = if jobs::busy() || paths.iter().any(sh::is_portable) { &[][..] } else { &extra[..] };
-    let picked = sh::show(h, paths, extra, at);
+    let folders: Vec<PathBuf> = if desk() { vec![] } else { paths.iter().filter(|p| p.is_dir()).cloned().collect() };
+    let newtab = (!folders.is_empty() && folders.len() == paths.len()).then(|| (MENU_NEWTAB, newtab_label()));
+    let extra: Vec<(u32, &str)> = if jobs::busy() || paths.iter().any(sh::is_portable) { vec![] } else { extra };
+    let mut shown: Vec<(u32, &str)> = Vec::new();
+    shown.extend(newtab); // topmost, above everything else
+    shown.extend(extra);
+    let picked = sh::show(h, paths, &shown, at);
     match picked {
+        Ok(sh::MenuChoice::Custom(MENU_NEWTAB)) => open_in_new_tab(h, &folders),
         Ok(sh::MenuChoice::Custom(MENU_CMD)) => open_cmd(here),
         Ok(sh::MenuChoice::Custom(MENU_TERM)) => open_term(here),
         Ok(sh::MenuChoice::Custom(MENU_CMD_ADMIN)) => open_admin(h, here, false),
@@ -646,9 +663,12 @@ fn edit_pin(h: HWND, path: &Path, action: pins::Action) {
 
 fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, at: POINT) {
     if sh::is_portable(&path) { return; }
-    let extra = [(MENU_PIN, pins::Action::Unpin.label())];
-    match sh::show(h, std::slice::from_ref(&path), if pinned_row { &extra } else { &[] }, pinned_row.then_some(at)) {
+    let mut extra: Vec<(u32, &str)> = Vec::new();
+    if !desk() && path.is_dir() { extra.push((MENU_NEWTAB, newtab_label())); }
+    if pinned_row { extra.push((MENU_PIN, pins::Action::Unpin.label())); }
+    match sh::show(h, std::slice::from_ref(&path), &extra, pinned_row.then_some(at)) {
         Ok(sh::MenuChoice::Custom(MENU_PIN)) => edit_pin(h, &path, pins::Action::Unpin),
+        Ok(sh::MenuChoice::Custom(MENU_NEWTAB)) => open_in_new_tab(h, &[path]),
         Ok(_) => ui::nav_refresh(), // e.g. a drive was ejected
         Err(_) if pinned_row => unsafe {
             // The Shell may not have a menu for a disconnected folder. Its shortcut can still be removed.
@@ -749,7 +769,9 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     if this_pc(&cur_dir()) {
         let menu = CreatePopupMenu();
         menu::item(menu, 1, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"), false);
-        if menu::track(h, menu) == 1 { ui::nav_refresh(); reload(h); }
+        menu::submenu(menu, "\u{E713}", t!("Параметры", "Settings"), settings_menu());
+        let id = menu::track(h, menu);
+        if id == 1 { ui::nav_refresh(); reload(h); } else if (50..=67).contains(&id) { settings_action(h, id); }
         return;
     }
     let m = CreatePopupMenu();
@@ -787,6 +809,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::item(m, 16, "\u{E7B3}", t!("Скрытые элементы", "Hidden items", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目", es: "Elementos ocultos", de: "Ausgeblendete Elemente", fr: "Éléments masqués", tr: "Gizli öğeler", tw: "隱藏的項目"), SHOW_HIDDEN.load(Relaxed));
         menu::item(m, 13, "\u{E81C}", t!("Группировать по дате", "Group by date", ja: "日付でグループ化", pt: "Agrupar por data", zh: "按日期分组", es: "Agrupar por fecha", de: "Nach Datum gruppieren", fr: "Grouper par date", tr: "Tarihe göre grupla", tw: "依日期分組"), group_on());
         menu::item(m, 32, "\u{E737}", t!("Все папки в одном окне", "All folders in one window", ja: "すべてのフォルダーを 1 つのウィンドウで", pt: "Todas as pastas em uma janela", zh: "所有文件夹使用同一窗口", es: "Todas las carpetas en una ventana", de: "Alle Ordner in einem Fenster", fr: "Tous les dossiers dans une seule fenêtre", tr: "Tüm klasörler tek pencerede", tw: "所有資料夾使用同一視窗"), single_marker().exists());
+        menu::submenu(m, "\u{E713}", t!("Параметры", "Settings"), settings_menu());
     } else {
         menu::item(m, 8, "\u{E8D2}", t!("Упорядочить значки по имени", "Sort icons by name", ja: "名前順にアイコンを並べ替え", pt: "Classificar ícones por nome", zh: "按名称排列图标", es: "Ordenar íconos por nombre", de: "Symbole nach Name sortieren", fr: "Trier les icônes par nom", tr: "Simgeleri ada göre sırala", tw: "依名稱排列圖示"), false);
         menu::item(m, 9, "\u{E787}", t!("Упорядочить значки по дате", "Sort icons by date", ja: "日付順にアイコンを並べ替え", pt: "Classificar ícones por data", zh: "按日期排列图标", es: "Ordenar íconos por fecha", de: "Symbole nach Datum sortieren", fr: "Trier les icônes par date", tr: "Simgeleri tarihe göre sırala", tw: "依日期排列圖示"), false);
@@ -824,6 +847,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         33 | 34 => return open_admin(h, &dir, id == 34),
         35 => return winrust_common::settings::open("ms-settings:display"),
         36 => return winrust_common::settings::open("ms-settings:personalization"),
+        50..=67 => return settings_action(h, id),
         20..=23 => SORT_COL.store(id as usize - 20, Relaxed), // the reload below sorts again
         30 | 31 => SORT_ASC.store(id == 30, Relaxed),
         13 => flip_marker(&group_marker()),
@@ -1192,21 +1216,51 @@ unsafe fn refresh_if_changed(h: HWND) {
     }
 }
 
+/// SetWindowText only when the text differs: a window that gets the same text again repaints for nothing.
+fn set_text_if_changed(h: HWND, text: &str) {
+    if h.is_null() { return; }
+    let want = w(text);
+    let mut cur = vec![0u16; want.len() + 1];
+    let n = unsafe { GetWindowTextW(h, cur.as_mut_ptr(), cur.len() as i32) } as usize;
+    if n == want.len() - 1 && cur[..n] == want[..n] { return; }
+    unsafe { SetWindowTextW(h, want.as_ptr()) };
+}
+
+/// Remembers the top row of the details view for the folder being left, so coming back (a tab, Back) shows the same place.
+fn tops_remember(list: HWND, dir: PathBuf) {
+    if dir.as_os_str().is_empty() || ST.with_borrow(|st| st.thumbs) { return; } // the icon view has no top row to ask for
+    let top = put(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    TOPS.with_borrow_mut(|t| {
+        if top == 0 { t.remove(&dir); } else { if t.len() > 200 { t.clear(); } t.insert(dir, top); }
+    });
+}
+
+fn tops_restore(list: HWND, dir: &Path, n: usize) {
+    let top = TOPS.with_borrow(|t| t.get(dir).copied()).unwrap_or(0);
+    if top == 0 || n == 0 || ST.with_borrow(|st| st.thumbs) { return; }
+    let per = put(list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
+    put(list, LVM_ENSUREVISIBLE, (top + per - 1).min(n - 1), 0); // the last row of that page in view puts `top` at the top
+}
+
 fn load(h: HWND, dir: PathBuf) {
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
     let Some(rows) = rows_of(&dir) else { return };
     SEEN_CHANGE.set(seen);
-    if !desk() { unsafe { SetWindowTextW(h, w(&address_text(&dir)).as_ptr()) }; }
-    let same = ST.with_borrow(|st| st.dir == dir); // a reload keeps the scroll (#281)
+    let title = address_text(&dir);
+    if !desk() { set_text_if_changed(h, &title); } // the same title again would still repaint the caption
+    let (same, left) = ST.with_borrow(|st| (st.dir == dir, st.dir.clone())); // a reload keeps the scroll (#281)
     let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) { *t = dir.clone(); }
         st.dir = dir.clone(); st.rows = rows;
         if !NAV.load(Relaxed) { st.hist.visit(dir.clone()); }
         (st.list, st.tab, st.edit, st.active, st.rows.len())
     });
-    unsafe { SetWindowTextW(edit, w(&address_text(&dir)).as_ptr()) };
+    set_text_if_changed(edit, &title);
     shellwin::navigated(&dir);
     ui::set_search(None); // a folder again: the pill shows its path
+    // another folder: the list is rebuilt out of sight and painted once, so a tab click or a click on a folder does not flash
+    let quiet = !desk() && !same;
+    if quiet { tops_remember(list, left); put(list, WM_SETREDRAW, 0, 0); }
     if !desk() { list_view(list, this_pc(&dir)); ui::place_edit(tab); }
     tab_text(tab, active, &label(&dir), false);
     ui::nav_dirty(); // the pane highlights where we are
@@ -1220,13 +1274,20 @@ fn load(h: HWND, dir: PathBuf) {
         put(list, LVM_DELETEALLITEMS, 0, 0);
         if desk() { desk::fill(list, n); } else { put(list, LVM_SETITEMCOUNT, n, 0); }
     }
+    if quiet {
+        tops_restore(list, &dir, n);
+        put(list, WM_SETREDRAW, 1, 0);
+        unsafe { InvalidateRect(list, ptr::null(), 1) };
+    }
     if !this_pc(&dir) {
         folder_sizes(h, dir, ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()));
     }
+    session_save();
 }
 
 fn list_view(list: HWND, drives: bool) {
-    ui::drive_columns(list, drives);
+    thread_local!(static SHOWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) });
+    if SHOWN.replace(Some(drives)) != Some(drives) { ui::drive_columns(list, drives); } // new column titles repaint the header: only when they differ
     let thumbs = ST.with_borrow(|st| st.thumbs) && !drives;
     let mode = if thumbs { LV_VIEW_ICON } else { LV_VIEW_DETAILS };
     if put(list, LVM_GETVIEW, 0, 0) != mode as isize {
@@ -1318,11 +1379,11 @@ fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
     if out.is_empty() && !other.is_empty() { (other, cut, true) } else { (out, cut, false) }
 }
 
-/// Drops all thumbnails and invalidates in-flight ones; call whenever the rows are replaced.
+/// The rows were replaced: pictures still being made for the old rows are dropped. The finished ones stay in THUMB_CACHE,
+/// so a row that comes back finds its picture there.
 fn reset_thumbs() {
-    GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let himl = ST.with_borrow(|st| st.himl);
-    unsafe { ImageList_Remove(himl as _, -1) };
+    GEN.fetch_add(1, Relaxed);
+    sh::thumb_clear();
 }
 
 /// Bytes under `p`, not following junctions or symlinks (they point elsewhere, often back up the tree); stops when `stale`.
@@ -1389,21 +1450,70 @@ fn col(list: HWND, i: i32, text: &str, width: i32, right: bool) {
     put(list, LVM_INSERTCOLUMNW, i as usize, &c as *const _ as isize);
 }
 
+thread_local! {
+    /// Tabs that were closed, the newest last (Ctrl+Shift+T and the tab menu bring them back).
+    static CLOSED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Keeps the open tabs for the next start (settings.rs). Cheap: the file is rewritten only when the tabs changed.
+fn session_save() {
+    if desk() { return; }
+    let (tabs, active) = ST.with_borrow(|st| (st.tabs.clone(), st.active));
+    settings::write_session(&tabs, active);
+}
+
+/// Started with a folder to show (a double click, "show in folder", /select): the saved tabs stay out of it.
+fn explicit_launch() -> bool {
+    namespace_target().is_some() || env::args().skip(1).any(|a| a != "--new-window")
+}
+
+/// The tabs of the last session that can still be opened (a folder deleted since is dropped) and the active one.
+fn restore_session_tabs() -> Option<(Vec<PathBuf>, usize)> {
+    let (tabs, active) = settings::read_session()?;
+    let mut kept: Vec<PathBuf> = Vec::new();
+    let mut shown = 0;
+    for (i, p) in tabs.into_iter().enumerate() {
+        if !(this_pc(&p) || p.is_dir() || zipx::split_zip(&p).is_some()) { continue; }
+        if i == active { shown = kept.len(); }
+        kept.push(p);
+    }
+    if kept.is_empty() { return None; }
+    let last = kept.len() - 1;
+    Some((kept, shown.min(last)))
+}
+
 /// Opens a new tab on the current folder.
 fn tab_new() {
     let tab = ST.with_borrow_mut(|st| { st.tabs.push(st.dir.clone()); st.active = st.tabs.len() - 1; st.tab });
     tab_text(tab, 0, "", true);
+    session_save();
 }
 
 /// Opens `dir` in a new tab, staying on the current one (middle click on a folder row).
 fn tab_open(dir: PathBuf) {
     let tab = ST.with_borrow_mut(|st| { st.tabs.push(dir); st.tab });
     tab_text(tab, 0, "", true); // insert: the bar repaints with the new tab, the listing stays
+    session_save();
 }
 
+/// "Open in New Tab" of a folder's menu: each folder gets a tab and the last one comes to the front, as in Explorer.
+fn open_in_new_tab(h: HWND, dirs: &[PathBuf]) {
+    if dirs.is_empty() { return; }
+    for d in dirs { tab_open(d.clone()); }
+    let last = ST.with_borrow(|st| st.tabs.len() - 1);
+    tab_show(h, last);
+}
+
+/// Shows tab `i`, whatever the window shows now.
+fn tab_show(h: HWND, i: usize) {
+    let dir = ST.with_borrow_mut(|st| { if i >= st.tabs.len() { return None; } st.active = i; Some(st.tabs[i].clone()) });
+    if let Some(dir) = dir { load(h, dir); }
+}
+
+/// A click on a tab. The tab that is already shown is left alone: reading the folder again made the list flash.
 fn tab_select(h: HWND, i: usize) {
-    let dir = ST.with_borrow_mut(|st| { st.active = i; st.tabs[i].clone() });
-    load(h, dir);
+    if ST.with_borrow(|st| i == st.active) { return; }
+    tab_show(h, i);
 }
 
 fn tab_close(h: HWND) {
@@ -1419,25 +1529,293 @@ fn tab_close(h: HWND) {
 fn tab_close_at(h: HWND, i: usize) {
     let (tab, was_active) = ST.with_borrow_mut(|st| {
         if st.tabs.len() < 2 || i >= st.tabs.len() { return (st.tab, None); }
-        st.tabs.remove(i);
+        let gone = st.tabs.remove(i);
+        if !gone.as_os_str().is_empty() {
+            CLOSED.with_borrow_mut(|c| { c.push(gone); if c.len() > 20 { c.remove(0); } });
+        }
         let before = st.active;
         st.active = if i < before { before - 1 } else { before.min(st.tabs.len() - 1) };
         (st.tab, Some(i == before))
     });
     match was_active {
-        Some(true) => { let a = ST.with_borrow(|st| st.active); tab_select(h, a); }
-        Some(false) => tab_text(tab, 0, "", false),
+        Some(true) => { let a = ST.with_borrow(|st| st.active); tab_show(h, a); }
+        Some(false) => { tab_text(tab, 0, "", false); session_save(); }
         None => {}
     }
 }
 
-fn toggle_view(h: HWND) {
+/// Another tab on the same folder, right of tab `i`, shown at once (the tab menu's Duplicate).
+fn tab_duplicate(h: HWND, i: usize) {
+    let path = ST.with_borrow_mut(|st| {
+        let p = st.tabs.get(i)?.clone();
+        st.tabs.insert(i + 1, p.clone());
+        st.active = i + 1;
+        Some(p)
+    });
+    if let Some(p) = path { load(h, p); }
+}
+
+/// Moves tab `i` to place `to`; the active tab stays the same one.
+fn tab_move(i: usize, to: usize) {
+    let tab = ST.with_borrow_mut(|st| {
+        if i >= st.tabs.len() || to >= st.tabs.len() || i == to { return st.tab; }
+        let p = st.tabs.remove(i);
+        st.tabs.insert(to, p);
+        st.active = if st.active == i { to } else if i < st.active && to >= st.active { st.active - 1 } else if i > st.active && to <= st.active { st.active + 1 } else { st.active };
+        st.tab
+    });
+    tab_text(tab, 0, "", false);
+    session_save();
+}
+
+fn tab_close_others(h: HWND, keep: usize) {
+    let count = ST.with_borrow(|st| st.tabs.len());
+    if keep >= count { return; }
+    tab_select(h, keep); // so none of the tabs closed below is the shown one
+    for j in (0..count).rev().filter(|&j| j != keep) { tab_close_at(h, j); }
+}
+
+fn tab_close_right(h: HWND, from: usize) {
+    let count = ST.with_borrow(|st| st.tabs.len());
+    if from >= count { return; }
+    tab_select(h, from);
+    for j in (from + 1..count).rev() { tab_close_at(h, j); }
+}
+
+fn tab_reopen(h: HWND) {
+    if let Some(p) = CLOSED.with_borrow_mut(|c| c.pop()) { open_in_new_tab(h, &[p]); }
+}
+
+/// A new window on `dir` (its own process: `--new-window` skips the hand-over to an open window).
+fn open_new_window(dir: &Path) {
+    if let Ok(exe) = env::current_exe() { let _ = std::process::Command::new(exe).arg("--new-window").arg(dir).spawn(); }
+}
+
+fn newtab_label() -> &'static str {
+    t!("Открыть в новой вкладке", "Open in New Tab", ja: "新しいタブで開く", pt: "Abrir em nova guia", zh: "在新标签页中打开", es: "Abrir en pestaña nueva", de: "In neuem Tab öffnen", fr: "Ouvrir dans un nouvel onglet", tr: "Yeni sekmede aç", tw: "在新分頁中開啟")
+}
+
+/// The right-click menu of a tab.
+fn tab_menu(h: HWND, i: usize) {
+    let (count, path) = ST.with_borrow(|st| (st.tabs.len(), st.tabs.get(i).cloned()));
+    let Some(path) = path else { return };
+    let can_reopen = CLOSED.with_borrow(|c| !c.is_empty());
+    unsafe {
+        let m = CreatePopupMenu();
+        let add = |id: usize, glyph: &'static str, label: &str, on: bool| { if on { menu::item(m, id, glyph, label, false) } else { menu::item_off(m, id, glyph, label) } };
+        add(1, "\u{E710}", t!("Новая вкладка", "New tab"), true);
+        add(2, "\u{E8C8}", t!("Дублировать вкладку", "Duplicate tab"), true);
+        add(3, "\u{E8A7}", t!("Открыть в новом окне", "Open in new window"), !sh::is_portable(&path));
+        menu::sep(m);
+        add(4, "\u{E72B}", t!("Переместить влево", "Move left"), i > 0);
+        add(5, "\u{E72A}", t!("Переместить вправо", "Move right"), i + 1 < count);
+        menu::sep(m);
+        add(6, "\u{E711}", t!("Закрыть вкладку", "Close tab"), count > 1);
+        add(7, "\u{E711}", t!("Закрыть другие вкладки", "Close other tabs"), count > 1);
+        add(8, "\u{E711}", t!("Закрыть вкладки справа", "Close tabs to the right"), i + 1 < count);
+        menu::sep(m);
+        add(9, "\u{E7A7}", t!("Открыть закрытую вкладку (Ctrl+Shift+T)", "Reopen closed tab (Ctrl+Shift+T)"), can_reopen);
+        match menu::track(h, m) {
+            1 => { tab_new(); }
+            2 => tab_duplicate(h, i),
+            3 => open_new_window(&path),
+            4 => tab_move(i, i.saturating_sub(1)),
+            5 => tab_move(i, i + 1),
+            6 => tab_close_at(h, i),
+            7 => tab_close_others(h, i),
+            8 => tab_close_right(h, i),
+            9 => tab_reopen(h),
+            _ => {}
+        }
+    }
+}
+
+// ---------- view, thumbnail size and settings ----------
+
+/// The cell of the thumbnail view: the picture plus the lines of the name under it, so the text is never cut off
+/// (it was: the cell kept room for one line while Windows wraps a name over two).
+fn apply_thumb_layout(list: HWND) {
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, GetTextMetricsW, ReleaseDC, SelectObject, TEXTMETRICW};
+    unsafe {
+        let dc = GetDC(list);
+        let old = SelectObject(dc, SendMessageW(list, WM_GETFONT, 0, 0) as _);
+        let mut tm: TEXTMETRICW = std::mem::zeroed();
+        GetTextMetricsW(dc, &mut tm);
+        SelectObject(dc, old);
+        ReleaseDC(list, dc);
+        let line = (tm.tmHeight + tm.tmExternalLeading).max(ui::sc(16));
+        let (edge, lines) = (thumb(), settings::label_lines());
+        let (cx, cy) = (edge + ui::sc(28), edge + lines * line + ui::sc(22));
+        // one line: a long name ends in "..."; two lines: it wraps
+        let style = GetWindowLongPtrW(list, GWL_STYLE);
+        let wanted = if lines == 1 { style | LVS_NOLABELWRAP as isize } else { style & !(LVS_NOLABELWRAP as isize) };
+        if wanted != style { SetWindowLongPtrW(list, GWL_STYLE, wanted); }
+        put(list, LVM_SETICONSPACING, 0, ((cy as isize) << 16) | (cx as isize & 0xFFFF));
+    }
+}
+
+/// A fresh image list of the current thumbnail size; every picture made before is dropped and asked for again.
+fn thumb_images_new() {
+    let (list, old) = ST.with_borrow(|st| (st.list, st.himl));
+    let himl = unsafe { ImageList_Create(thumb(), thumb(), ILC_COLOR32, 64, 64) };
+    put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
+    if old != 0 { unsafe { ImageList_Destroy(old as _) }; }
+    ST.with_borrow_mut(|st| { st.himl = himl as isize; st.rows.iter_mut().for_each(|r| r.thumb = -2); });
+    THUMB_CACHE.with_borrow_mut(|c| c.clear());
+    GEN.fetch_add(1, Relaxed);
+    sh::thumb_clear();
+}
+
+/// How many pictures the cache keeps: about 128 MB of them, whatever their size.
+fn thumb_cap() -> usize {
+    let e = thumb().max(1) as usize;
+    ((128usize << 20) / (e * e * 4)).clamp(300, 4000)
+}
+
+/// A picture a worker made: into the image list and the cache, and onto the row that asked if it is still where it was.
+fn thumb_store(d: &ThumbDone) {
+    if d.bmp == 0 || d.edge != thumb() || !ST.with_borrow(|st| st.thumbs) { return; }
+    let full = THUMB_CACHE.with_borrow(|c| c.len()) >= thumb_cap();
+    if full { thumb_images_new(); } // too many: start over rather than grow without end
+    let (list, himl) = ST.with_borrow(|st| (st.list, st.himl));
+    let idx = unsafe { ImageList_Add(himl as _, d.bmp as _, ptr::null_mut()) };
+    if idx < 0 { return; }
+    THUMB_CACHE.with_borrow_mut(|c| { c.insert(d.path.clone(), (idx, d.time, d.size)); });
+    let row = ST.with_borrow_mut(|st| {
+        if d.era != GEN.load(Relaxed) { return None; } // another listing since: the cache serves the rows that come back
+        let dir = st.dir.clone();
+        (d.row < st.rows.len() && !st.rows[d.row].hdr && dir.join(&st.rows[d.row].name) == d.path).then(|| { st.rows[d.row].thumb = idx; d.row })
+    });
+    match row {
+        Some(i) => { put(list, LVM_REDRAWITEMS, i, i as isize); }
+        None if full => unsafe { InvalidateRect(list, ptr::null(), 0); }, // the rows ask again
+        None => {}
+    }
+}
+
+/// Details or thumbnails; the choice is remembered for the next window.
+fn set_view(h: HWND, on: bool) {
     if this_pc(&cur_dir()) && !ui::searching() { return; }
-    let (list, on) = ST.with_borrow_mut(|st| { st.thumbs = !st.thumbs; (st.list, st.thumbs) });
+    let (list, was) = ST.with_borrow_mut(|st| { let was = st.thumbs; st.thumbs = on; (st.list, was) });
+    if was == on { return; }
     THUMBS.store(on, Relaxed);
+    settings::set_thumb_view(on);
     ui::row_height(list, !on);
     put(list, LVM_SETVIEW, if on { LV_VIEW_ICON } else { LV_VIEW_DETAILS } as usize, 0);
     reload(h);
+}
+
+fn toggle_view(h: HWND) {
+    let on = ST.with_borrow(|st| st.thumbs);
+    set_view(h, !on);
+}
+
+/// A new thumbnail size (px, rounded into the allowed range).
+fn set_thumb_size(v: i32) {
+    let v = settings::clamp_thumb(v);
+    if v == settings::thumb_size() { return; }
+    settings::set_thumb_size(v);
+    thumb_images_new();
+    let list = ST.with_borrow(|st| st.list);
+    apply_thumb_layout(list);
+    unsafe { InvalidateRect(list, ptr::null(), 1) };
+}
+
+/// Ctrl + wheel over the thumbnails, and the menu's Larger / Smaller: one step up (1) or down (-1).
+fn thumb_zoom(dir: i32) { set_thumb_size(settings::thumb_size() + dir.signum() * settings::THUMB_STEP); }
+
+/// The thumbnail, label and row options, shared by the View menu and the Settings menu. Item ids 51..=67 (settings_action).
+fn view_options(m: HMENU) {
+    use settings::{ROW_HEIGHTS, THUMB_DEFAULT, THUMB_MAX, THUMB_MIN, THUMB_PRESETS};
+    let edge = settings::thumb_size();
+    unsafe {
+        let sizes = CreatePopupMenu();
+        menu::item_off(sizes, 0, "\u{E91B}", &tf!("Сейчас: {} px", "Now: {} px", edge));
+        menu::sep(sizes);
+        let names = [t!("Маленькие", "Small"), t!("Средние", "Medium"), t!("Крупные", "Large"), t!("Очень крупные", "Extra large"), t!("Огромные", "Huge")];
+        for (k, px) in THUMB_PRESETS.iter().enumerate() { menu::item(sizes, 51 + k, "\u{E91B}", &format!("{} ({px} px)", names[k]), edge == *px); }
+        menu::sep(sizes);
+        let (up, down) = (t!("Крупнее (Ctrl + колесо вверх)", "Larger (Ctrl + wheel up)"), t!("Мельче (Ctrl + колесо вниз)", "Smaller (Ctrl + wheel down)"));
+        if edge < THUMB_MAX { menu::item(sizes, 56, "\u{E710}", up, false) } else { menu::item_off(sizes, 56, "\u{E710}", up) }
+        if edge > THUMB_MIN { menu::item(sizes, 57, "\u{E738}", down, false) } else { menu::item_off(sizes, 57, "\u{E738}", down) }
+        menu::item(sizes, 58, "\u{E777}", &tf!("По умолчанию ({} px)", "Default ({} px)", THUMB_DEFAULT), false);
+        menu::submenu(m, "\u{E91B}", t!("Размер эскизов", "Thumbnail size"), sizes);
+
+        let lines = CreatePopupMenu();
+        menu::item(lines, 59, "\u{E8D2}", t!("1 строка", "1 line"), settings::label_lines() == 1);
+        menu::item(lines, 60, "\u{E8D2}", t!("2 строки", "2 lines"), settings::label_lines() == 2);
+        menu::submenu(m, "\u{E8D2}", t!("Имя под эскизом", "Name under a thumbnail"), lines);
+
+        let rows = CreatePopupMenu();
+        let names = [t!("Компактная", "Compact"), t!("Обычная", "Normal"), t!("Свободная", "Comfortable")];
+        for (k, px) in ROW_HEIGHTS.iter().enumerate() { menu::item(rows, 61 + k, "\u{E8FD}", names[k], settings::row_height() == *px); }
+        menu::submenu(m, "\u{E8FD}", t!("Высота строк (таблица)", "Row height (details)"), rows);
+
+        menu::sep(m);
+        menu::item(m, 67, "\u{E72C}", t!("Пересоздать эскизы", "Rebuild thumbnails"), false);
+    }
+}
+
+/// The View button: Details / Thumbnails and their options.
+fn view_menu(h: HWND) {
+    let thumbs = ST.with_borrow(|st| st.thumbs);
+    unsafe {
+        let m = CreatePopupMenu();
+        menu::item(m, 65, "\u{E8FD}", t!("Таблица", "Details"), !thumbs);
+        menu::item(m, 66, "\u{E80A}", t!("Эскизы", "Thumbnails"), thumbs);
+        menu::sep(m);
+        view_options(m);
+        let id = menu::track(h, m);
+        if id != 0 { settings_action(h, id); }
+    }
+}
+
+/// The Settings submenu of the folder menu (also Ctrl+,).
+fn settings_menu() -> HMENU {
+    unsafe {
+        let s = CreatePopupMenu();
+        menu::item(s, 50, "\u{E81C}", t!("Восстанавливать вкладки при запуске", "Restore last session on start"), settings::restore_session());
+        menu::sep(s);
+        view_options(s);
+        menu::sep(s);
+        menu::item(s, 64, "\u{E777}", t!("Сбросить параметры", "Reset settings"), false);
+        s
+    }
+}
+
+fn settings_popup(h: HWND) {
+    let id = unsafe { menu::track(h, settings_menu()) };
+    if id != 0 { settings_action(h, id); }
+}
+
+/// What the View and Settings menus do (ids 50..=67).
+fn settings_action(h: HWND, id: i32) {
+    let list = ST.with_borrow(|st| st.list);
+    let redraw = |list: HWND| unsafe { InvalidateRect(list, ptr::null(), 1) };
+    match id {
+        50 => settings::set_restore_session(!settings::restore_session()),
+        51..=55 => { set_view(h, true); set_thumb_size(settings::THUMB_PRESETS[id as usize - 51]); }
+        56 => { set_view(h, true); thumb_zoom(1); }
+        57 => { set_view(h, true); thumb_zoom(-1); }
+        58 => { set_view(h, true); set_thumb_size(settings::THUMB_DEFAULT); }
+        59 | 60 => { settings::set_label_lines(id - 58); apply_thumb_layout(list); redraw(list); }
+        61..=63 => {
+            settings::set_row_height(settings::ROW_HEIGHTS[id as usize - 61]);
+            ui::row_height(list, !ST.with_borrow(|st| st.thumbs));
+            redraw(list);
+        }
+        64 => {
+            settings::reset();
+            thumb_images_new();
+            apply_thumb_layout(list);
+            ui::row_height(list, !ST.with_borrow(|st| st.thumbs));
+            redraw(list);
+        }
+        65 => set_view(h, false),
+        66 => set_view(h, true),
+        67 => { thumb_images_new(); redraw(list); }
+        _ => {}
+    }
 }
 
 /// Address box in search mode: empty, a grey hint says what typing does (a "?" in front still works, for those used to it).
@@ -1698,23 +2076,69 @@ mod sh {
         }
     }
 
-    /// Background thumbnail loader: GetImage for each (era, row, path) asked for, result posted to the main window.
-    pub fn start_thumbs(main: isize) -> std::sync::mpsc::Sender<(u32, usize, PathBuf)> {
-        let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, PathBuf)>();
-        std::thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            for (era, row, path) in rx {
-                if era != super::GEN.load(std::sync::atomic::Ordering::Relaxed) { continue; }
-                let Ok(f) = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(&path).as_ptr()), None) else { continue };
-                let Ok(bmp) = f.GetImage(SIZE { cx: super::THUMB, cy: super::THUMB }, SIIGBF_BIGGERSIZEOK) else { continue };
-                let padded = pad(bmp.0);
-                windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp.0 as _);
-                if padded.is_null() { continue; }
-                let b = Box::new((era, row, padded as isize));
-                let _ = PostMessageW(Some(HWND(main as *mut c_void)), super::WM_THUMB, WPARAM(Box::into_raw(b) as usize), LPARAM(0));
+    /// A thumbnail to make: the row that asked (`era` = which listing), its path, and what makes a picture stale (time, size).
+    pub struct ThumbJob { pub era: u32, pub row: usize, pub path: PathBuf, pub dir: bool, pub time: u64, pub size: u64, pub edge: i32 }
+    // the newest job is taken first: what is on screen now is what the user waits for
+    static QUEUE: std::sync::Mutex<Vec<ThumbJob>> = std::sync::Mutex::new(Vec::new());
+    static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+    pub fn thumb_enqueue(job: ThumbJob) {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push(job);
+        WAKE.notify_one();
+    }
+
+    /// Drops the jobs nobody waits for any more (another folder, another size).
+    pub fn thumb_clear() { QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear(); }
+
+    fn next_job() -> ThumbJob {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(job) = q.pop() { return job; }
+            q = WAKE.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Background thumbnail loaders: a few workers, so one slow file (a big video, a dead share) does not hold up the rest.
+    /// Each result is posted to the main window as a ThumbDone.
+    pub fn start_thumbs(main: isize) {
+        let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 4);
+        for _ in 0..workers {
+            std::thread::spawn(move || {
+                unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+                std::iter::repeat_with(next_job).for_each(|job| unsafe {
+                    if job.era != super::GEN.load(std::sync::atomic::Ordering::Relaxed) { return; }
+                    let bmp = make_thumb(&job.path, job.dir, job.edge).unwrap_or(0);
+                    let done = Box::new(super::ThumbDone { era: job.era, row: job.row, path: job.path, time: job.time, size: job.size, edge: job.edge, bmp });
+                    let raw = Box::into_raw(done);
+                    if PostMessageW(Some(HWND(main as *mut c_void)), super::WM_THUMB, WPARAM(raw as usize), LPARAM(0)).is_err() {
+                        let d = Box::from_raw(raw); // the window is gone
+                        if d.bmp != 0 { windows_sys::Win32::Graphics::Gdi::DeleteObject(d.bmp as _); }
+                    }
+                });
+            });
+        }
+    }
+
+    /// The picture of a row, at most `edge` px square, as an HBITMAP the caller deletes: the shell's thumbnail, or the file
+    /// type's icon for a folder, for a file without a picture and for a picture that could not be made, so a failure is
+    /// never an empty cell.
+    unsafe fn make_thumb(path: &PathBuf, dir: bool, edge: i32) -> Option<isize> {
+        unsafe {
+            let f = SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide(path).as_ptr()), None).ok()?;
+            let size = SIZE { cx: edge, cy: edge };
+            let mut got = None;
+            if !dir {
+                // a file that is busy, or a handler that was not ready, often works a moment later
+                for attempt in 0..3 {
+                    if let Ok(b) = f.GetImage(size, SIIGBF_RESIZETOFIT) { got = Some(b); break; }
+                    if attempt < 2 { std::thread::sleep(std::time::Duration::from_millis(150)); }
+                }
             }
-        });
-        tx
+            let bmp = match got { Some(b) => b, None => f.GetImage(size, SIIGBF_ICONONLY).ok()? };
+            let padded = pad(bmp.0, edge);
+            windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp.0 as _);
+            (!padded.is_null()).then_some(padded as isize)
+        }
     }
 
     /// The item's picture, at most `size` on a side, as an HBITMAP the caller deletes. Blocks: for worker threads.
@@ -1728,11 +2152,10 @@ mod sh {
         }
     }
 
-    /// Centers `src` (any size up to THUMB, 32-bit with alpha) on a transparent THUMB x THUMB bitmap: ImageList_Add needs exact sizes.
-    unsafe fn pad(src: *mut c_void) -> *mut c_void {
+    /// Centers `src` (any size up to `t`, 32-bit with alpha) on a transparent `t` x `t` bitmap: ImageList_Add needs exact sizes.
+    unsafe fn pad(src: *mut c_void, t: i32) -> *mut c_void {
         use windows_sys::Win32::Graphics::Gdi::*;
         unsafe {
-            let t = super::THUMB;
             let mut bm: BITMAP = std::mem::zeroed();
             GetObjectW(src as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as _);
             let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -2815,10 +3238,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     SetTimer(h, 7, 2000, None); // live wallpaper on / off (desk::check_live)
                 } else {
                     SetTimer(h, 11, 1500, None); // refresh_if_changed
-                    let himl = ImageList_Create(THUMB, THUMB, ILC_COLOR32, 64, 64);
+                    let himl = ImageList_Create(thumb(), thumb(), ILC_COLOR32, 64, 64);
                     put(list, LVM_SETIMAGELIST, LVSIL_NORMAL as usize, himl as isize);
-                    put(list, LVM_SETICONSPACING, 0, ((THUMB as isize + 34) << 16) | (THUMB as isize + 24));
-                    let _ = TX.set(sh::start_thumbs(h as isize));
+                    sh::start_thumbs(h as isize);
                     ST.with_borrow_mut(|st| st.himl = himl as isize);
                     // the same columns, in the same order, as Explorer's details view
                     col(list, 0, t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称", es: "Nombre", fr: "Nom", tr: "Ad", tw: "名稱", ko: "이름"), ui::sc(360), false);
@@ -2828,6 +3250,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     ui::style_browser_list(list, edit);
                     if single_click() { put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_ONECLICKACTIVATE as usize, LVS_EX_ONECLICKACTIVATE as isize); }
                     preview::attach(list);
+                    apply_thumb_layout(list); // the cell of the thumbnail view: picture plus the lines of the name
+                    if settings::thumb_view() { ST.with_borrow_mut(|st| st.thumbs = true); THUMBS.store(true, Relaxed); } // the view the last window had
                 }
                 ST.with_borrow_mut(|st| { st.list = list; st.tab = tab; st.edit = edit; st.tabs = vec![PathBuf::new()]; });
                 if !desk() { ui::place_edit(tab); }
@@ -2839,7 +3263,17 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 // and walks up from there to the desktop window: it must accept the drop too
                 if desk() { let _ = sh::register_drop(h as _, h as isize); }
                 let (start, pick) = if desk() { (sh::desktop_dirs().into_iter().next().unwrap_or_default(), None) } else { window_target() };
-                load(h, start);
+                // started without a folder to show: the tabs the last window had come back
+                let restored = if !desk() && pick.is_none() && !explicit_launch() && settings::restore_session() { restore_session_tabs() } else { None };
+                match restored {
+                    Some((tabs, active)) => {
+                        let first = tabs[active].clone();
+                        ST.with_borrow_mut(|st| { st.tabs = tabs; st.active = active; });
+                        load(h, first);
+                        if ST.with_borrow(|st| st.dir.as_os_str().is_empty()) { load(h, start); } // that folder cannot be read now
+                    }
+                    None => load(h, start),
+                }
                 // the list is still 0x0 here, so scrolling to the row now is lost: select it once the window is shown and sized
                 if let Some(name) = pick { PostMessageW(h, WM_SELECT, Box::into_raw(Box::new(name)) as usize, 0); }
                 if desk() {
@@ -2872,6 +3306,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let mut client = RECT::default();
                     GetClientRect(h, &mut client);
                     ui::layout_children(client.right, client.bottom);
+                    apply_thumb_layout(list); // the text height changed with the DPI
                     // Layout normally fills the Name column; across a DPI change, scale the user's actual widths instead.
                     for (i, width) in widths.into_iter().enumerate() {
                         put(list, LVM_SETCOLUMNWIDTH, i, (width * dpi + old / 2) / old);
@@ -2953,7 +3388,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     5 => nav(h, false),
                     6 => { if let Some(p) = up_target(&cur_dir()) { load(h, p) } }
                     7 => { ui::nav_refresh(); reload(h) }
-                    8 => toggle_view(h),
+                    8 => view_menu(h),
+                    40 => tab_menu(h, lp as usize), // right click on a tab
+                    45 => thumb_zoom(lp as i32), // Ctrl + wheel over the thumbnails
                     9 => search_focus(),
                     10..=14 => {
                         let (list, dir, paths) = selected();
@@ -3040,8 +3477,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             if r.hdr { if it.mask & LVIF_IMAGE != 0 { it.iImage = I_IMAGENONE; } return; }
                             if it.mask & LVIF_IMAGE != 0 && *thumbs && !drives {
                                 if r.thumb == -2 {
-                                    r.thumb = -1;
-                                    if let Some(tx) = TX.get() { let _ = tx.send((GEN.load(std::sync::atomic::Ordering::Relaxed), i, dir.join(&r.name))); }
+                                    let full = dir.join(&r.name);
+                                    let key_size = if r.dir { 0 } else { r.size }; // a folder's size is filled in later: not part of its key
+                                    let hit = THUMB_CACHE.with_borrow(|c| c.get(&full).filter(|e| e.1 == r.time && e.2 == key_size).map(|e| e.0));
+                                    if let Some(idx) = hit { r.thumb = idx; } else {
+                                        r.thumb = -1;
+                                        sh::thumb_enqueue(sh::ThumbJob { era: GEN.load(Relaxed), row: i, path: full, dir: r.dir, time: r.time, size: key_size, edge: thumb() });
+                                    }
                                 }
                                 it.iImage = if r.thumb >= 0 { r.thumb } else { I_IMAGENONE };
                             } else if it.mask & LVIF_IMAGE != 0 {
@@ -3081,9 +3523,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             let i = (*(lp as *const NMITEMACTIVATE)).iItem as isize;
                             if let Some(drive) = drive_at(i) {
                                 let menu = CreatePopupMenu();
+                                menu::item(menu, 3, "\u{E8A7}", newtab_label(), false);
                                 menu::item(menu, 1, "\u{E838}", t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"), false);
                                 menu::item(menu, 2, "\u{E946}", t!("Свойства", "Properties", ja: "プロパティ", pt: "Propriedades", zh: "属性", es: "Propiedades", de: "Eigenschaften", fr: "Propriétés", tr: "Özellikler", tw: "內容"), false);
-                                match menu::track(h, menu) { 1 => load(h, drive), 2 => properties(&drive), _ => {} }
+                                match menu::track(h, menu) { 1 => load(h, drive), 2 => properties(&drive), 3 => open_in_new_tab(h, &[drive]), _ => {} }
                             } else { bg_menu(h, None); }
                             return 1;
                         }
@@ -3191,6 +3634,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             0x48 if ctrl => { SHOW_HIDDEN.fetch_xor(true, Relaxed); } // Ctrl+H: hidden files
                             0x74 => if showing_drives() { ui::nav_refresh(); }, // F5: reload below
                             0x4D if ctrl => { toggle_view(h); return 0; } // Ctrl+M: details <-> thumbnails
+                            0x54 if ctrl && shift && !desk() => { tab_reopen(h); return 0; } // Ctrl+Shift+T: the tab closed last
+                            0xBC if ctrl && !desk() => { settings_popup(h); return 0; } // Ctrl+,: Settings
                             0x54 if ctrl => tab_new(),
                             0x09 if ctrl => {
                                 let next = ST.with_borrow(|st| (st.active + 1) % st.tabs.len());
@@ -3259,14 +3704,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 0
             }
             WM_THUMB => {
-                let (era, row, bmp) = *Box::from_raw(wp as *mut (u32, usize, isize));
-                let (list, himl) = ST.with_borrow(|st| (st.list, st.himl));
-                if era == GEN.load(std::sync::atomic::Ordering::Relaxed) {
-                    let idx = ImageList_Add(himl as _, bmp as _, ptr::null_mut());
-                    let ok = idx >= 0 && ST.with_borrow_mut(|st| st.rows.get_mut(row).map(|r| r.thumb = idx).is_some());
-                    if ok { put(list, LVM_REDRAWITEMS, row, row as isize); }
-                }
-                windows_sys::Win32::Graphics::Gdi::DeleteObject(bmp as _);
+                let d = Box::from_raw(wp as *mut ThumbDone);
+                thumb_store(&d);
+                if d.bmp != 0 { windows_sys::Win32::Graphics::Gdi::DeleteObject(d.bmp as _); }
                 0
             }
             WM_GO => {
@@ -3327,7 +3767,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE if desk() => { power::ask(); 0 }
-            WM_DESTROY => { if !desk() { save_place(h); } shellwin::revoke(); PostQuitMessage(0); 0 }
+            WM_DESTROY => { if !desk() { save_place(h); session_save(); } shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }
@@ -3374,6 +3814,7 @@ fn main() {
     let new_window = env::args().skip(1).any(|arg| arg == "--new-window");
     if !bin && !new_window && env::args().nth(1).as_deref() != Some("--desktop") && single_marker().exists() && give_to_open_window() { return; }
     sh::init();
+    settings::load();
     unsafe {
         // DPI awareness is declared in the manifest. The screen DPI is just the startup default.
         ui::init_scale();
