@@ -189,6 +189,127 @@ thread_local! {
     static PV_AWAY: Cell<u64> = const { Cell::new(0) };
 }
 
+/// How long the pointer rests on a preview card before that window is peeked at full size (ms). Moving between cards while
+/// a peek is up follows at once.
+const PEEK_DELAY_MS: u32 = 400;
+/// The dark ground of the peek: the other windows are out of the way, the previewed one is shown on it.
+pub(crate) const PEEK_GROUND: u32 = 0x0014_1414;
+
+thread_local! {
+    /// The peek window: a borderless, click-through popup over the monitor's work area that shows one window live at its real size.
+    pub(crate) static PEEKWND: Cell<HWND> = const { Cell::new(null_mut()) };
+    static PEEK_ID: Cell<isize> = const { Cell::new(0) }; // its DWM thumbnail, 0 = none
+    static PEEK_FOR: Cell<HWND> = const { Cell::new(null_mut()) };
+}
+
+/// What the peek may cover: the monitor of the previews, minus the strip the bar occupies (the bar stays in view).
+unsafe fn peek_area(pv: HWND) -> Option<RECT> {
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(MonitorFromWindow(pv, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 { return None; }
+    let mut a = mi.rcMonitor;
+    let bar = BAR.load(Relaxed) as HWND;
+    let mut b: RECT = zeroed();
+    if !bar.is_null() && IsWindowVisible(bar) != 0 && GetWindowRect(bar, &mut b) != 0 && b.right > a.left && b.left < a.right && b.bottom > a.top && b.top < a.bottom {
+        let (bw, bh) = (b.right - b.left, b.bottom - b.top);
+        if bw >= bh {
+            // along the top or the bottom edge
+            if (b.top + b.bottom) / 2 > (a.top + a.bottom) / 2 { a.bottom = a.bottom.min(b.top); } else { a.top = a.top.max(b.bottom); }
+        } else if (b.left + b.right) / 2 > (a.left + a.right) / 2 {
+            a.right = a.right.min(b.left);
+        } else {
+            a.left = a.left.max(b.right);
+        }
+    }
+    (a.right - a.left > 0 && a.bottom - a.top > 0).then_some(a)
+}
+
+/// Where the peeked window is drawn inside the peek (client coordinates of `area`'s size): at its real place on the screen
+/// like Windows' peek does; a minimized window, or one that is not on this monitor, is centered instead, as large as it is.
+fn peek_destination(area: RECT, window: Option<RECT>, src: SIZE) -> Option<RECT> {
+    let local = RECT { left: 0, top: 0, right: area.right - area.left, bottom: area.bottom - area.top };
+    if src.cx <= 0 || src.cy <= 0 { return None; }
+    if let Some(wr) = window {
+        let seen = wr.right > area.left && wr.left < area.right && wr.bottom > area.top && wr.top < area.bottom;
+        if seen {
+            let (x, y) = (wr.left - area.left, wr.top - area.top);
+            return Some(RECT { left: x, top: y, right: x + src.cx, bottom: y + src.cy });
+        }
+    }
+    fit_thumbnail(local, src)
+}
+
+/// Shows `target` at full size over the desktop, below the previews and the bar. Nothing happens when the option is off or the
+/// window cannot be shown (DWM has no picture of it).
+pub(crate) unsafe fn show_peek(pv: HWND, target: HWND) {
+    let pk = PEEKWND.get();
+    if pk.is_null() || opt(Opt::NoPeek) != 0 || IsWindow(target) == 0 { return; }
+    if PEEK_FOR.get() == target && IsWindowVisible(pk) != 0 { return; }
+    let Some(area) = peek_area(pv) else { return };
+    drop_peek_thumbnail();
+    let (w, h) = (area.right - area.left, area.bottom - area.top);
+    // behind the previews: they stay in front of the peek and keep the pointer
+    SetWindowPos(pk, pv, area.left, area.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    let mut id = 0isize;
+    if DwmRegisterThumbnail(pk, target, &mut id) != 0 { hide_peek(); return; }
+    let mut src = SIZE { cx: 0, cy: 0 };
+    let mut wr: RECT = zeroed();
+    let rect = (IsIconic(target) == 0 && GetWindowRect(target, &mut wr) != 0).then_some(wr);
+    let dest = (DwmQueryThumbnailSourceSize(id, &mut src) >= 0).then(|| peek_destination(area, rect, src)).flatten();
+    let Some(dest) = dest else {
+        DwmUnregisterThumbnail(id);
+        hide_peek();
+        return;
+    };
+    let p = DWM_THUMBNAIL_PROPERTIES {
+        dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_SOURCECLIENTAREAONLY,
+        rcDestination: dest,
+        rcSource: zeroed(),
+        opacity: 255,
+        fVisible: 1,
+        fSourceClientAreaOnly: 0,
+    };
+    if DwmUpdateThumbnailProperties(id, &p) < 0 {
+        DwmUnregisterThumbnail(id);
+        hide_peek();
+        return;
+    }
+    PEEK_ID.set(id);
+    PEEK_FOR.set(target);
+    InvalidateRect(pk, null(), 1);
+}
+
+unsafe fn drop_peek_thumbnail() {
+    let id = PEEK_ID.replace(0);
+    if id != 0 { DwmUnregisterThumbnail(id); }
+}
+
+pub(crate) unsafe fn hide_peek() {
+    let pk = PEEKWND.get();
+    if pk.is_null() { return; }
+    drop_peek_thumbnail();
+    PEEK_FOR.set(null_mut());
+    if IsWindowVisible(pk) != 0 { ShowWindow(pk, SW_HIDE); }
+}
+
+pub(crate) unsafe extern "system" fn peek_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => HTTRANSPARENT as isize, // the pointer belongs to what is under it
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// The pointer moved onto card `k` of the previews (None = onto no card): a peek is up already, it follows at once; otherwise
+/// the pointer has to rest for a moment first, so just passing over the cards does not flash windows.
+unsafe fn peek_hover(pv: HWND, k: Option<usize>) {
+    KillTimer(pv, 2);
+    let Some(k) = k else { return hide_peek() };
+    let Some(w) = PV.with_borrow(|p| p.0.get(k).copied()) else { return };
+    let pk = PEEKWND.get();
+    if !pk.is_null() && IsWindowVisible(pk) != 0 { show_peek(pv, w) } else { SetTimer(pv, 2, PEEK_DELAY_MS, None); }
+}
+
 /// Shows the windows of app button `btn` as live previews above it. False when it has no windows (the caller shows the tip).
 pub(crate) unsafe fn show_preview(btn: i32, cx: i32) -> bool {
     let wins: Vec<HWND> = BTNS.with_borrow(|b| b.get(btn as usize).map(|b| b.wins.clone()).unwrap_or_default()).into_iter().filter(|&w| IsWindow(w) != 0).collect();
@@ -209,6 +330,7 @@ unsafe fn layout(pv: HWND, wins: Vec<HWND>, cx: i32) {
     let (mut rects, tw, th) = grid(wins.len(), scw - sc(16) - 2 * pad, sch / 2, sc(CARD_W), sc(CARD_H), sc(GAP));
     rects.iter_mut().for_each(|r| *r = RECT { left: r.left + pad, top: r.top + pad, right: r.right + pad, bottom: r.bottom + pad });
     let (w, h) = (tw + 2 * pad, th + 2 * pad);
+    hide_peek(); // the cards are laid out again: nothing is hovered
     let old = PV.take();
     let mut ids = old.2;
     unregister(pv, &mut ids);
@@ -231,6 +353,8 @@ pub(crate) unsafe fn hide_preview() {
         return;
     }
     KillTimer(pv, 1);
+    KillTimer(pv, 2);
+    hide_peek();
     ShowWindow(pv, SW_HIDE);
     let (_, _, mut ids, _) = PV.take();
     unregister(pv, &mut ids);
@@ -246,6 +370,7 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
             let k = PV.with_borrow(|p| card_at(&p.1, x, y));
             if PV.with_borrow_mut(|p| std::mem::replace(&mut p.3, k)) != k {
                 InvalidateRect(hwnd, null(), 0);
+                peek_hover(hwnd, k);
             }
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
@@ -267,12 +392,21 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 bring(w);
             }
         }
+        WM_TIMER if wp == 2 => {
+            KillTimer(hwnd, 2);
+            // the pointer rested on a card: that window comes up at full size
+            if let Some(w) = PV.with_borrow(|p| p.3.and_then(|k| p.0.get(k).copied())) { show_peek(hwnd, w); }
+        }
         WM_TIMER if wp == 1 => {
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             let mut wr: RECT = zeroed();
             GetWindowRect(hwnd, &mut wr);
             let inside = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
+            if !inside {
+                KillTimer(hwnd, 2);
+                hide_peek(); // off the cards (back on the button, or away): the windows are as they were
+            }
             if inside || HOT.get() == PV_BTN.get() {
                 PV_AWAY.set(0);
             } else if PV_AWAY.get() == 0 {

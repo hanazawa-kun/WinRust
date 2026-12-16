@@ -1,7 +1,7 @@
-//! rust-explorer's own settings (thumbnail size, label lines, row height, the view, "restore the last session") and the
-//! saved session (the open tabs and the active one). Plain text files in %APPDATA%\rust-explorer: `settings.txt`
-//! (`key=value` lines) and `session.txt` (`active=N`, then one `tab=path` line per tab).
-use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed}};
+//! rust-explorer's own settings (thumbnail size, label lines, row height, the view, "restore the last session", natural
+//! sort, what opens pictures and .zip files) and the saved session (the open tabs and the active one). Plain text files in
+//! %APPDATA%\rust-explorer: `settings.txt` (`key=value` lines) and `session.txt` (`active=N`, then one `tab=path` line per tab).
+use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering::Relaxed}};
 
 pub const THUMB_MIN: i32 = 48;
 pub const THUMB_MAX: i32 = 256;
@@ -18,6 +18,21 @@ static LINES: AtomicI32 = AtomicI32::new(2);
 static ROW: AtomicI32 = AtomicI32::new(ROW_DEFAULT);
 static RESTORE: AtomicBool = AtomicBool::new(true);
 static THUMB_VIEW: AtomicBool = AtomicBool::new(false);
+/// Natural sort order of names (file2 before file10): on unless it is switched off.
+static NATURAL: AtomicBool = AtomicBool::new(true);
+static OPEN: AtomicU8 = AtomicU8::new(0);
+
+/// What a double click / Enter does with the kinds of files rust-explorer can show itself (pictures in the photo viewer,
+/// .zip as a folder).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenMode {
+    /// The default: the app the user picked in Windows ("Open with" > "Always") wins; without such a choice the built-in viewer opens it.
+    Auto = 0,
+    /// Always the app Windows has for the file type, as Explorer does.
+    System = 1,
+    /// Always the built-in viewer (photo viewer, .zip as a folder).
+    Builtin = 2,
+}
 
 fn dir() -> PathBuf { PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("rust-explorer") }
 fn settings_file() -> PathBuf { dir().join("settings.txt") }
@@ -32,12 +47,22 @@ pub fn label_lines() -> i32 { LINES.load(Relaxed) }
 pub fn row_height() -> i32 { ROW.load(Relaxed) }
 pub fn restore_session() -> bool { RESTORE.load(Relaxed) }
 pub fn thumb_view() -> bool { THUMB_VIEW.load(Relaxed) }
+impl OpenMode {
+    /// The word in settings.txt; an unknown word is the default.
+    fn parse(v: &str) -> OpenMode { match v { "system" => OpenMode::System, "builtin" => OpenMode::Builtin, _ => OpenMode::Auto } }
+    fn word(self) -> &'static str { match self { OpenMode::Auto => "auto", OpenMode::System => "system", OpenMode::Builtin => "builtin" } }
+}
+
+pub fn natural_sort() -> bool { NATURAL.load(Relaxed) }
+pub fn open_mode() -> OpenMode { match OPEN.load(Relaxed) { 1 => OpenMode::System, 2 => OpenMode::Builtin, _ => OpenMode::Auto } }
 
 pub fn set_thumb_size(v: i32) { THUMB.store(clamp_thumb(v), Relaxed); save(); }
 pub fn set_label_lines(v: i32) { LINES.store(v.clamp(1, 2), Relaxed); save(); }
 pub fn set_row_height(v: i32) { ROW.store(if ROW_HEIGHTS.contains(&v) { v } else { ROW_DEFAULT }, Relaxed); save(); }
 pub fn set_restore_session(on: bool) { RESTORE.store(on, Relaxed); save(); }
 pub fn set_thumb_view(on: bool) { if THUMB_VIEW.swap(on, Relaxed) != on { save(); } }
+pub fn set_natural_sort(on: bool) { NATURAL.store(on, Relaxed); save(); }
+pub fn set_open_mode(m: OpenMode) { OPEN.store(m as u8, Relaxed); save(); }
 
 /// Everything back to the defaults (the saved session stays).
 pub fn reset() {
@@ -45,13 +70,16 @@ pub fn reset() {
     LINES.store(2, Relaxed);
     ROW.store(ROW_DEFAULT, Relaxed);
     RESTORE.store(true, Relaxed);
+    NATURAL.store(true, Relaxed);
+    OPEN.store(OpenMode::Auto as u8, Relaxed);
     save();
 }
 
 fn render() -> String {
     format!(
-        "thumb={}\nlines={}\nrows={}\nrestore={}\nview={}\n",
-        thumb_size(), label_lines(), row_height(), u8::from(restore_session()), if thumb_view() { "thumbs" } else { "details" }
+        "thumb={}\nlines={}\nrows={}\nrestore={}\nview={}\nnatural={}\nopen={}\n",
+        thumb_size(), label_lines(), row_height(), u8::from(restore_session()), if thumb_view() { "thumbs" } else { "details" },
+        u8::from(natural_sort()), open_mode().word()
     )
 }
 
@@ -66,6 +94,8 @@ fn apply(text: &str) {
             "rows" => if let Ok(n) = v.parse::<i32>() { ROW.store(if ROW_HEIGHTS.contains(&n) { n } else { ROW_DEFAULT }, Relaxed) },
             "restore" => RESTORE.store(v != "0", Relaxed),
             "view" => THUMB_VIEW.store(v == "thumbs", Relaxed),
+            "natural" => NATURAL.store(v != "0", Relaxed),
+            "open" => OPEN.store(OpenMode::parse(v) as u8, Relaxed),
             _ => {}
         }
     }
@@ -99,12 +129,15 @@ pub fn render_session(tabs: &[PathBuf], active: usize) -> String {
     out
 }
 
+/// More tabs than this in a session file is junk (or a runaway): the rest is ignored rather than opened.
+pub const MAX_SESSION_TABS: usize = 40;
+
 pub fn parse_session(text: &str) -> Option<(Vec<PathBuf>, usize)> {
     let mut active = 0usize;
     let mut tabs = Vec::new();
-    for line in text.lines() {
+    for line in text.trim_start_matches('\u{feff}').lines() {
         if let Some(v) = line.strip_prefix("active=") { active = v.trim().parse().unwrap_or(0); }
-        else if let Some(p) = line.strip_prefix("tab=") { if !p.trim().is_empty() { tabs.push(PathBuf::from(p.trim_end_matches('\r'))); } }
+        else if let Some(p) = line.strip_prefix("tab=") { if !p.trim().is_empty() && tabs.len() < MAX_SESSION_TABS { tabs.push(PathBuf::from(p.trim_end_matches('\r'))); } }
     }
     (!tabs.is_empty()).then(|| { let a = active.min(tabs.len() - 1); (tabs, a) })
 }
@@ -112,6 +145,8 @@ pub fn parse_session(text: &str) -> Option<(Vec<PathBuf>, usize)> {
 pub fn read_session() -> Option<(Vec<PathBuf>, usize)> { parse_session(&fs::read_to_string(session_file()).ok()?) }
 
 /// Writes the session when it changed since the last write (it is called after every navigation).
+/// The file is written to a temp name and renamed over the old one, so a crash or a power cut in the middle of the write
+/// never leaves a half-written session behind.
 pub fn write_session(tabs: &[PathBuf], active: usize) {
     thread_local!(static LAST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
     let text = render_session(tabs, active);
@@ -119,7 +154,32 @@ pub fn write_session(tabs: &[PathBuf], active: usize) {
     if LAST.with_borrow(|l| *l == text) { return; }
     let f = session_file();
     let _ = fs::create_dir_all(f.parent().unwrap_or(&f));
-    if fs::write(f, &text).is_ok() { LAST.with_borrow_mut(|l| *l = text); }
+    let tmp = f.with_extension("tmp");
+    let ok = (fs::write(&tmp, &text).is_ok() && fs::rename(&tmp, &f).is_ok()) || fs::write(&f, &text).is_ok();
+    if ok { LAST.with_borrow_mut(|l| *l = text); } else { let _ = fs::remove_file(&tmp); }
+}
+
+// ---------- who keeps the session ----------
+
+static OWNER: AtomicBool = AtomicBool::new(false);
+
+/// Several windows are separate processes, and every one of them used to rewrite session.txt on each navigation (the last
+/// one to move won) and to bring the whole last session back at its start: a second window then opened the same tabs again.
+/// Now one window at a time owns the session: the first to ask gets a named mutex, and only the owner saves it and restores
+/// it. Any other window starts on This PC with a single tab. The owner's process ending frees the name, so the next window
+/// that asks (when it saves) takes over.
+pub fn claim_session() -> bool {
+    if OWNER.load(Relaxed) { return true; }
+    use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError}, System::Threading::CreateMutexW};
+    let name: Vec<u16> = "Local\\rust-explorer-session\0".encode_utf16().collect();
+    unsafe {
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if h.is_null() { return false; } // no access: another (elevated) rust-explorer owns it
+        if GetLastError() == ERROR_ALREADY_EXISTS { CloseHandle(h); return false; }
+        // the handle is kept on purpose: the mutex lives exactly as long as this process
+    }
+    OWNER.store(true, Relaxed);
+    true
 }
 
 #[cfg(test)]
@@ -142,6 +202,21 @@ mod tests {
         let (back, active) = parse_session(&text).unwrap();
         assert_eq!(back, vec![PathBuf::from(r"C:\a"), PathBuf::from(r"D:\b")]);
         assert_eq!(active, 1, "the share in front was dropped, so the active tab moves up");
+    }
+
+    #[test]
+    fn session_reading_is_capped_and_survives_a_bom() {
+        let mut text = String::from("\u{feff}active=1\n");
+        for i in 0..(MAX_SESSION_TABS + 10) { text.push_str(&format!("tab=C:\\t{i}\n")); }
+        let (tabs, active) = parse_session(&text).unwrap();
+        assert_eq!((tabs.len(), active), (MAX_SESSION_TABS, 1));
+    }
+
+    #[test]
+    fn open_mode_words_round_trip_and_junk_is_the_default() {
+        for m in [OpenMode::Auto, OpenMode::System, OpenMode::Builtin] { assert_eq!(OpenMode::parse(m.word()), m); }
+        assert_eq!(OpenMode::parse("junk"), OpenMode::Auto);
+        assert_eq!(OpenMode::parse(""), OpenMode::Auto);
     }
 
     #[test]

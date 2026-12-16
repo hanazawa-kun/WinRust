@@ -247,14 +247,50 @@ fn row(name: String, m: Option<&fs::Metadata>) -> Row {
     Row { name, dir: m.is_some_and(|m| m.is_dir()), size: m.map_or(0, |m| m.len()), time: m.map_or(0, |m| m.last_write_time()), icon: -1, thumb: -2, hdr: false }
 }
 
+/// Names in natural order, the way Explorer lists them: a run of digits counts by its value, so "file2" comes before
+/// "file10" (plain text order puts "file10" first). Letters compare without case; "a1" and "a01" are equal in value and the
+/// shorter spelling goes first, so the order is still total and stable. Callers pass names already lowercased.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    fn digits(it: &mut std::iter::Peekable<std::str::Chars>) -> String {
+        let mut run = String::new();
+        while let Some(&c) = it.peek() { if c.is_ascii_digit() { run.push(c); it.next(); } else { break; } }
+        run
+    }
+    let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (x.peek().copied(), y.peek().copied()) {
+            (None, None) => return Equal,
+            (None, Some(_)) => return Less,
+            (Some(_), None) => return Greater,
+            (Some(p), Some(q)) if p.is_ascii_digit() && q.is_ascii_digit() => {
+                let (da, db) = (digits(&mut x), digits(&mut y));
+                let (ta, tb) = (da.trim_start_matches('0'), db.trim_start_matches('0'));
+                // more digits = bigger number (no leading zeros left), then digit by digit
+                let o = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| da.len().cmp(&db.len()));
+                if o != Equal { return o; }
+            }
+            (Some(p), Some(q)) => {
+                if p != q { return p.cmp(&q); }
+                x.next();
+                y.next();
+            }
+        }
+    }
+}
+
 /// Folders first (unless "Folders first" is off in the folder's menu, #162); inside each group by the column (0 name, 1 size, 2 modified), ties by name.
+/// Names sort naturally (file2 before file10) unless that is switched off in the Sort menu.
 fn sort_rows(rows: &mut [Row], col: usize, asc: bool) {
     let key = |r: &Row| r.name.rsplit('\\').next().unwrap_or("").to_lowercase();
+    let natural = settings::natural_sort();
+    let by_name = |a: &str, b: &str| if natural { natural_cmp(a, b) } else { a.cmp(b) };
     let mixed = !desk() && mixed_marker().exists();
     rows.sort_by(|a, b| {
-        let o = match col { 1 => a.time.cmp(&b.time), 2 => type_text(&a.name, a.dir).cmp(&type_text(&b.name, b.dir)), 3 => a.size.cmp(&b.size), _ => key(a).cmp(&key(b)) };
+        let (ka, kb) = (key(a), key(b));
+        let o = match col { 1 => a.time.cmp(&b.time), 2 => type_text(&a.name, a.dir).cmp(&type_text(&b.name, b.dir)), 3 => a.size.cmp(&b.size), _ => by_name(&ka, &kb) };
         let dirs = if mixed { std::cmp::Ordering::Equal } else { (!a.dir).cmp(&!b.dir) };
-        dirs.then(if asc { o } else { o.reverse() }).then_with(|| key(a).cmp(&key(b)))
+        dirs.then(if asc { o } else { o.reverse() }).then_with(|| by_name(&ka, &kb))
     });
     // grouped by date: the groups are contiguous (the stable sort keeps the order above inside each one)
     if group_on() { bucket_refresh(); rows.sort_by_cached_key(|r| bucket(r.time)); }
@@ -376,6 +412,33 @@ fn is_pic(p: &std::path::Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "tif", "tiff", "webp", "heic", "avif"].contains(&e.to_ascii_lowercase().as_str()))
 }
 
+/// Did the user pick a program for this file type in Windows ("Open with" > "Always", or an app that made itself the
+/// default for this user)? Then that program must win over rust-explorer's own viewers.
+fn user_picked_app(ext: &str) -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    if ext.is_empty() || ext.len() > 32 || ext.contains(['\\', '/']) { return false; }
+    let has = |sub: String, value: Option<&str>| -> bool {
+        let (sub, val) = (w(&sub), value.map(w));
+        let mut size = 0u32;
+        // only the existence matters: a value that is there answers (the size of it comes back, the data is not asked for)
+        unsafe { RegGetValueW(HKEY_CURRENT_USER, sub.as_ptr(), val.as_ref().map_or(ptr::null(), |v| v.as_ptr()), RRF_RT_REG_SZ, ptr::null_mut(), ptr::null_mut(), &mut size) == 0 }
+    };
+    has(format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{ext}\UserChoice"), Some("ProgId"))
+        || has(format!(r"Software\Classes\.{ext}"), None)
+}
+
+/// Does rust-explorer open this file itself (the photo viewer for pictures, a .zip as a folder) instead of the program
+/// Windows has for it? Settings > "Open pictures and .zip with": Auto (the default) lets the program the user chose in
+/// Windows win and uses the built-in viewer only when nothing was chosen; Windows default always hands it to Windows;
+/// Built-in always uses ours.
+fn open_builtin(p: &Path) -> bool {
+    match settings::open_mode() {
+        settings::OpenMode::System => false,
+        settings::OpenMode::Builtin => true,
+        settings::OpenMode::Auto => p.extension().and_then(|e| e.to_str()).is_none_or(|e| !user_picked_app(e)),
+    }
+}
+
 fn properties(path: &PathBuf) {
     let (f, v) = (w(&path.to_string_lossy()), w("properties"));
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
@@ -487,8 +550,8 @@ unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
     else if is_dir && desk() { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn(); }
     else if is_dir { load(h, p) }
     else if sh::is_portable(&p) { let _ = sh::open_portable(h, &p); } // a file on a phone: the shell copies it out and opens it
-    else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && p.is_file() { load(h, p) } // a zip opens like a folder; "Extract here" is in its menu
-    else if let Some(exe) = tool("photoview").filter(|_| is_pic(&p)) { let _ = std::process::Command::new(exe).arg(&p).spawn(); }
+    else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) && p.is_file() && open_builtin(&p) { load(h, p) } // a zip opens like a folder (unless the user chose another program, see open_builtin); "Extract here" is in its menu
+    else if let Some(exe) = tool("photoview").filter(|_| is_pic(&p) && open_builtin(&p)) { let _ = std::process::Command::new(exe).arg(&p).spawn(); }
     else {
         // like Explorer: the exe starts in its own folder (games look for files next to it)
         let dir = p.parent().map(|d| w(&d.to_string_lossy()));
@@ -771,7 +834,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::item(menu, 1, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"), false);
         menu::submenu(menu, "\u{E713}", t!("Параметры", "Settings"), settings_menu());
         let id = menu::track(h, menu);
-        if id == 1 { ui::nav_refresh(); reload(h); } else if (50..=67).contains(&id) { settings_action(h, id); }
+        if id == 1 { ui::nav_refresh(); reload(h); } else if (50..=71).contains(&id) { settings_action(h, id); }
         return;
     }
     let m = CreatePopupMenu();
@@ -802,6 +865,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::item(sort, 30, "\u{E74A}", t!("По возрастанию", "Ascending", ja: "昇順", pt: "Crescente", zh: "升序", es: "Ascendente", de: "Aufsteigend", fr: "Croissant", tr: "Artan", tw: "遞增"), asc);
         menu::item(sort, 31, "\u{E74B}", t!("По убыванию", "Descending", ja: "降順", pt: "Decrescente", zh: "降序", es: "Descendente", de: "Absteigend", fr: "Décroissant", tr: "Azalan", tw: "遞減"), !asc);
         menu::sep(sort);
+        menu::item(sort, 68, "\u{E8D2}", natural_label(), settings::natural_sort());
         menu::item(sort, 14, "\u{E8B7}", t!("Папки сверху", "Folders first", ja: "フォルダーを先頭に表示", pt: "Pastas primeiro", zh: "文件夹优先", es: "Carpetas primero", de: "Ordner zuerst", fr: "Dossiers en premier", tr: "Önce klasörler", tw: "資料夾優先"), !mixed_marker().exists());
         menu::submenu(m, "\u{E8CB}", t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式"), sort);
         menu::item(m, 15, "\u{E91B}", t!("Предпросмотр при наведении", "Preview on hover", ja: "ポイントしてプレビュー", pt: "Pré-visualizar ao passar o mouse", zh: "悬停预览", es: "Vista previa al pasar el ratón", de: "Vorschau beim Zeigen", fr: "Aperçu au survol", tr: "Üzerine gelince önizle", tw: "游標懸停預覽"), !preview::off_marker().exists());
@@ -847,7 +911,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         33 | 34 => return open_admin(h, &dir, id == 34),
         35 => return winrust_common::settings::open("ms-settings:display"),
         36 => return winrust_common::settings::open("ms-settings:personalization"),
-        50..=67 => return settings_action(h, id),
+        50..=71 => return settings_action(h, id),
         20..=23 => SORT_COL.store(id as usize - 20, Relaxed), // the reload below sorts again
         30 | 31 => SORT_ASC.store(id == 30, Relaxed),
         13 => flip_marker(&group_marker()),
@@ -894,11 +958,8 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
 
 /// Command line -> (folder to open, file to select there). Understands `/select,"C:\a\b.txt"` (what browsers and other
 /// apps pass for "show in folder"), a plain folder, or a plain file path (its folder, file selected).
-fn start_target() -> (PathBuf, Option<String>) {
-    parse_start_target(env::args().skip(1))
-}
-
-fn parse_start_target(args: impl Iterator<Item = String>) -> (PathBuf, Option<String>) {
+/// (None when the command line names no place at all: only flags such as `--new-window` or `/e`.)
+fn parse_start_target_opt(args: impl Iterator<Item = String>) -> Option<(PathBuf, Option<String>)> {
     let mut explicit_select = false;
     let mut rest: Vec<String> = Vec::new();
     for raw in args.filter(|arg| arg != "--new-window") {
@@ -949,22 +1010,28 @@ fn parse_start_target(args: impl Iterator<Item = String>) -> (PathBuf, Option<St
         }
     }
     if rest.is_empty() {
-        return (PathBuf::from("C:\\"), None);
+        return None;
     }
     let p = normalize_launch_path(&rest.join(" "));
     if p.as_os_str().is_empty() {
-        return (PathBuf::from("C:\\"), None);
+        return None;
     }
     if explicit_select {
         if let (Some(d), Some(name)) = (p.parent(), p.file_name()) {
-            return (d.to_path_buf(), Some(name.to_string_lossy().into_owned()));
+            return Some((d.to_path_buf(), Some(name.to_string_lossy().into_owned())));
         }
-        return (p, None);
+        return Some((p, None));
     }
-    match (p.is_file(), p.parent()) {
+    Some(match (p.is_file(), p.parent()) {
         (true, Some(d)) => (d.to_path_buf(), p.file_name().map(|n| n.to_string_lossy().into_owned())),
         _ => (p, None),
-    }
+    })
+}
+
+/// The test helper: the place, or the old `C:\` fallback of a command line that names none.
+#[cfg(test)]
+fn parse_start_target(args: impl Iterator<Item = String>) -> (PathBuf, Option<String>) {
+    parse_start_target_opt(args).unwrap_or((PathBuf::from("C:\\"), None))
 }
 
 fn normalize_launch_path(raw: &str) -> PathBuf {
@@ -1100,8 +1167,11 @@ fn address_text(path: &Path) -> String {
     if this_pc(path) { pc_label().into() } else { path.to_string_lossy().into_owned() }
 }
 
+/// What a new window shows first: the place on the command line, and This PC when it names none (a plain start, `--new-window`
+/// or a bare `/e`), as Explorer does.
 fn window_target() -> (PathBuf, Option<String>) {
-    if namespace_target().as_deref().is_some_and(is_this_pc_address) { (THIS_PC.into(), None) } else { start_target() }
+    if namespace_target().as_deref().is_some_and(is_this_pc_address) { return (THIS_PC.into(), None); }
+    parse_start_target_opt(env::args().skip(1)).unwrap_or((THIS_PC.into(), None))
 }
 
 fn up_target(path: &Path) -> Option<PathBuf> {
@@ -1455,25 +1525,52 @@ thread_local! {
     static CLOSED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
+/// This window started plainly and got the session: it is the one that brought the last session back.
+static PRIMARY: AtomicBool = AtomicBool::new(false);
+
 /// Keeps the open tabs for the next start (settings.rs). Cheap: the file is rewritten only when the tabs changed.
+/// Only the window that owns the session writes it (settings::claim_session), so a second or a new window never overwrites
+/// it; and a window that is still just This PC has nothing to remember unless it is the primary one.
 fn session_save() {
     if desk() { return; }
     let (tabs, active) = ST.with_borrow(|st| (st.tabs.clone(), st.active));
+    let empty_window = tabs.iter().all(|p| p.as_os_str().is_empty() || this_pc(p));
+    if empty_window && !PRIMARY.load(Relaxed) { return; }
+    if !settings::claim_session() { return; }
     settings::write_session(&tabs, active);
 }
 
-/// Started with a folder to show (a double click, "show in folder", /select): the saved tabs stay out of it.
+/// Started with something to show (a double click, "show in folder", /select) or as a new window (`--new-window`): the saved
+/// tabs stay out of it. A new window is one tab on This PC, never a second copy of the last session.
 fn explicit_launch() -> bool {
-    namespace_target().is_some() || env::args().skip(1).any(|a| a != "--new-window")
+    namespace_target().is_some() || env::args().len() > 1
+}
+
+/// Can this saved tab still be shown? A folder that is gone, an archive that is gone, a drive that is not there: no.
+fn tab_reachable(p: &Path) -> bool {
+    if this_pc(p) { return true; }
+    if let Some((arc, _)) = zipx::split_zip(p) { return arc.is_file(); }
+    p.is_dir()
 }
 
 /// The tabs of the last session that can still be opened (a folder deleted since is dropped) and the active one.
+/// Each tab is probed on a thread of its own with one shared deadline: a mapped network drive that is gone, or an empty
+/// drive, makes Windows wait many seconds, and the start must not wait with it (a tab that did not answer in time is dropped).
 fn restore_session_tabs() -> Option<(Vec<PathBuf>, usize)> {
     let (tabs, active) = settings::read_session()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (i, p) in tabs.iter().enumerate() {
+        let (tx, p) = (tx.clone(), p.clone());
+        std::thread::spawn(move || { let _ = tx.send((i, tab_reachable(&p))); });
+    }
+    drop(tx);
+    let mut ok = vec![false; tabs.len()];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+    while let Ok((i, good)) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) { ok[i] = good; }
     let mut kept: Vec<PathBuf> = Vec::new();
     let mut shown = 0;
     for (i, p) in tabs.into_iter().enumerate() {
-        if !(this_pc(&p) || p.is_dir() || zipx::split_zip(&p).is_some()) { continue; }
+        if !ok[i] { continue; }
         if i == active { shown = kept.len(); }
         kept.push(p);
     }
@@ -1482,11 +1579,31 @@ fn restore_session_tabs() -> Option<(Vec<PathBuf>, usize)> {
     Some((kept, shown.min(last)))
 }
 
-/// Opens a new tab on the current folder.
-fn tab_new() {
-    let tab = ST.with_borrow_mut(|st| { st.tabs.push(st.dir.clone()); st.active = st.tabs.len() - 1; st.tab });
+/// Shows the restored tabs. A tab whose folder cannot be read right now (no access, a drive that went away) is dropped, the
+/// next one is tried, and when none opens the window shows `start`: a tab that stays blank is never left behind.
+fn open_restored(h: HWND, tabs: Vec<PathBuf>, active: usize, start: PathBuf) {
+    ST.with_borrow_mut(|st| { st.tabs = tabs; st.active = active; });
+    loop {
+        let (a, path) = ST.with_borrow(|st| (st.active, st.tabs[st.active].clone()));
+        load(h, path);
+        if ST.with_borrow(|st| !st.dir.as_os_str().is_empty()) { return; }
+        let left = ST.with_borrow_mut(|st| { st.tabs.remove(a); st.active = a.min(st.tabs.len().saturating_sub(1)); st.tabs.len() });
+        if left == 0 {
+            ST.with_borrow_mut(|st| { st.tabs = vec![PathBuf::new()]; st.active = 0; });
+            load(h, start);
+            return;
+        }
+    }
+}
+
+/// Opens a new tab on This PC and shows it, as Explorer's "+" does (it used to copy the folder of the tab it was opened from).
+fn tab_new(h: HWND) { tab_new_at(h, THIS_PC.into()); }
+
+/// Opens a new tab on `dir` and shows it.
+fn tab_new_at(h: HWND, dir: PathBuf) {
+    let tab = ST.with_borrow_mut(|st| { st.tabs.push(dir.clone()); st.active = st.tabs.len() - 1; st.tab });
     tab_text(tab, 0, "", true);
-    session_save();
+    load(h, dir);
 }
 
 /// Opens `dir` in a new tab, staying on the current one (middle click on a folder row).
@@ -1616,7 +1733,7 @@ fn tab_menu(h: HWND, i: usize) {
         menu::sep(m);
         add(9, "\u{E7A7}", t!("Открыть закрытую вкладку (Ctrl+Shift+T)", "Reopen closed tab (Ctrl+Shift+T)"), can_reopen);
         match menu::track(h, m) {
-            1 => { tab_new(); }
+            1 => tab_new(h),
             2 => tab_duplicate(h, i),
             3 => open_new_window(&path),
             4 => tab_move(i, i.saturating_sub(1)),
@@ -1724,7 +1841,7 @@ fn set_thumb_size(v: i32) {
 /// Ctrl + wheel over the thumbnails, and the menu's Larger / Smaller: one step up (1) or down (-1).
 fn thumb_zoom(dir: i32) { set_thumb_size(settings::thumb_size() + dir.signum() * settings::THUMB_STEP); }
 
-/// The thumbnail, label and row options, shared by the View menu and the Settings menu. Item ids 51..=67 (settings_action).
+/// The thumbnail, label and row options, shared by the View menu and the Settings menu. Item ids 51..=67 (settings_action; 68..=71 are the sort and open options of the Settings menu).
 fn view_options(m: HMENU) {
     use settings::{ROW_HEIGHTS, THUMB_DEFAULT, THUMB_MAX, THUMB_MIN, THUMB_PRESETS};
     let edge = settings::thumb_size();
@@ -1770,11 +1887,22 @@ fn view_menu(h: HWND) {
     }
 }
 
+fn natural_label() -> &'static str {
+    t!("Естественная сортировка имён (файл2 раньше файл10)", "Natural sort of names (file2 before file10)", ja: "名前を自然順で並べ替え (file2 → file10)", pt: "Ordem natural dos nomes (file2 antes de file10)", zh: "名称自然排序 (file2 在 file10 之前)", es: "Orden natural de nombres (file2 antes de file10)", de: "Natürliche Namenssortierung (file2 vor file10)", fr: "Tri naturel des noms (file2 avant file10)")
+}
+
 /// The Settings submenu of the folder menu (also Ctrl+,).
 fn settings_menu() -> HMENU {
     unsafe {
         let s = CreatePopupMenu();
         menu::item(s, 50, "\u{E81C}", t!("Восстанавливать вкладки при запуске", "Restore last session on start"), settings::restore_session());
+        menu::item(s, 68, "\u{E8D2}", natural_label(), settings::natural_sort());
+        let open = CreatePopupMenu();
+        let mode = settings::open_mode();
+        menu::item(open, 69, "\u{E8E5}", t!("Авто: программа, выбранная в Windows, иначе встроенный просмотр", "Auto: the program chosen in Windows, else the built-in viewer"), mode == settings::OpenMode::Auto);
+        menu::item(open, 70, "\u{E8E5}", t!("Всегда программа Windows по умолчанию", "Always the Windows default program"), mode == settings::OpenMode::System);
+        menu::item(open, 71, "\u{E8E5}", t!("Всегда встроенный просмотр (картинки, .zip как папка)", "Always the built-in viewer (pictures, .zip as a folder)"), mode == settings::OpenMode::Builtin);
+        menu::submenu(s, "\u{E8E5}", t!("Открытие картинок и .zip", "Open pictures and .zip with"), open);
         menu::sep(s);
         view_options(s);
         menu::sep(s);
@@ -1788,7 +1916,7 @@ fn settings_popup(h: HWND) {
     if id != 0 { settings_action(h, id); }
 }
 
-/// What the View and Settings menus do (ids 50..=67).
+/// What the View and Settings menus do (ids 50..=71).
 fn settings_action(h: HWND, id: i32) {
     let list = ST.with_borrow(|st| st.list);
     let redraw = |list: HWND| unsafe { InvalidateRect(list, ptr::null(), 1) };
@@ -1814,6 +1942,8 @@ fn settings_action(h: HWND, id: i32) {
         65 => set_view(h, false),
         66 => set_view(h, true),
         67 => { thumb_images_new(); redraw(list); }
+        68 => { settings::set_natural_sort(!settings::natural_sort()); reload(h); } // the rows sort again
+        69..=71 => settings::set_open_mode([settings::OpenMode::Auto, settings::OpenMode::System, settings::OpenMode::Builtin][id as usize - 69]),
         _ => {}
     }
 }
@@ -3263,15 +3393,14 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 // and walks up from there to the desktop window: it must accept the drop too
                 if desk() { let _ = sh::register_drop(h as _, h as isize); }
                 let (start, pick) = if desk() { (sh::desktop_dirs().into_iter().next().unwrap_or_default(), None) } else { window_target() };
-                // started without a folder to show: the tabs the last window had come back
-                let restored = if !desk() && pick.is_none() && !explicit_launch() && settings::restore_session() { restore_session_tabs() } else { None };
+                // started plainly (no folder, no --new-window): the tabs the last window had come back, but only into the window that
+                // owns the session. A second window started while another is open (or two starts at once) is one tab on This PC.
+                let plain = !desk() && pick.is_none() && !explicit_launch();
+                let owner = plain && settings::claim_session();
+                PRIMARY.store(owner, Relaxed);
+                let restored = if owner && settings::restore_session() { restore_session_tabs() } else { None };
                 match restored {
-                    Some((tabs, active)) => {
-                        let first = tabs[active].clone();
-                        ST.with_borrow_mut(|st| { st.tabs = tabs; st.active = active; });
-                        load(h, first);
-                        if ST.with_borrow(|st| st.dir.as_os_str().is_empty()) { load(h, start); } // that folder cannot be read now
-                    }
+                    Some((tabs, active)) => open_restored(h, tabs, active, start),
                     None => load(h, start),
                 }
                 // the list is still 0x0 here, so scrolling to the row now is lost: select it once the window is shown and sized
@@ -3371,8 +3500,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_TAB => {
                 let s = Box::from_raw(wp as *mut String);
                 if let Some((dir, name)) = parse_tab(s.strip_suffix('\0').unwrap_or(&s)) {
-                    tab_new();
-                    load(h, dir);
+                    tab_new_at(h, dir);
                     if let Some(n) = name { select_row(&n); }
                     if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
                     SetForegroundWindow(h);
@@ -3383,7 +3511,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 match wp {
                     1 => { let n = ST.with_borrow(|st| st.tabs.len()); if (lp as usize) < n { tab_select(h, lp as usize); } }
                     2 => tab_close_at(h, lp as usize),
-                    3 => tab_new(),
+                    3 => tab_new(h),
                     4 => nav(h, true),
                     5 => nav(h, false),
                     6 => { if let Some(p) = up_target(&cur_dir()) { load(h, p) } }
@@ -3624,7 +3752,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             0x56 if ctrl && !this_pc(&dir) => paste(h, &dir),
                             // Ctrl+N: another tab, like the + button; Ctrl+Shift+N (and Ctrl+N on the desktop, which has no tabs): a new
                             // folder with its name box open, as in Explorer
-                            0x4E if ctrl && !shift && !desk() && !this_pc(&dir) => tab_new(),
+                            0x4E if ctrl && !shift && !desk() => { tab_new(h); return 0; }
                             0x4E if ctrl && !this_pc(&dir) => {
                                 let made = new_entry(&dir, t!("Новая папка", "New folder", ja: "新しいフォルダー", pt: "Nova pasta", zh: "新建文件夹", es: "Nueva carpeta", de: "Neuer Ordner", fr: "Nouveau dossier", tr: "Yeni klasör", tw: "新增資料夾"), true);
                                 reload(h);
@@ -3636,7 +3764,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             0x4D if ctrl => { toggle_view(h); return 0; } // Ctrl+M: details <-> thumbnails
                             0x54 if ctrl && shift && !desk() => { tab_reopen(h); return 0; } // Ctrl+Shift+T: the tab closed last
                             0xBC if ctrl && !desk() => { settings_popup(h); return 0; } // Ctrl+,: Settings
-                            0x54 if ctrl => tab_new(),
+                            0x54 if ctrl => { tab_new(h); return 0; }
                             0x09 if ctrl => {
                                 let next = ST.with_borrow(|st| (st.active + 1) % st.tabs.len());
                                 tab_select(h, next);
@@ -4092,6 +4220,42 @@ mod tests {
         assert_eq!(names(&v), ["A", "a.txt", "b.txt"]);
         sort_rows(&mut v, 1, true); // oldest first
         assert_eq!(names(&v), ["A", "b.txt", "a.txt"]);
+    }
+
+    #[test]
+    fn names_compare_naturally() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        use super::natural_cmp as n;
+        assert_eq!(n("file2.txt", "file10.txt"), Less);
+        assert_eq!(n("file10.txt", "file2.txt"), Greater);
+        assert_eq!(n("img 9", "img 10"), Less);
+        assert_eq!(n("a", "a"), Equal);
+        assert_eq!(n("a", "a1"), Less, "a shorter name goes first");
+        assert_eq!(n("1.txt", "a.txt"), Less, "digits come before letters");
+        assert_eq!(n("file1", "file01"), Less, "same value: the shorter spelling first");
+        assert_eq!(n("file01", "file2"), Less, "leading zeros do not change the value");
+        // numbers longer than any integer type still compare by value
+        assert_eq!(n("x99999999999999999999999", "x100000000000000000000000"), Less);
+        assert_eq!(n("v1.10", "v1.9"), Greater, "each run of digits counts alone");
+        assert_eq!(n("\u{43f}\u{440}1", "\u{43f}\u{440}2"), Less, "non-Latin names work too");
+    }
+
+    #[test]
+    fn natural_order_in_the_list() {
+        let mut v = vec![r("f10.txt", false, 0, 0), r("F2.txt", false, 0, 0), r("f1.txt", false, 0, 0), r("d10", true, 0, 0), r("d9", true, 0, 0)];
+        sort_rows(&mut v, 0, true);
+        assert_eq!(names(&v), ["d9", "d10", "f1.txt", "F2.txt", "f10.txt"]);
+        sort_rows(&mut v, 0, false);
+        assert_eq!(names(&v), ["d10", "d9", "f10.txt", "F2.txt", "f1.txt"], "descending flips the files, the folders stay on top");
+    }
+
+    #[test]
+    fn a_command_line_without_a_place_is_this_pc_not_c() {
+        let none = |items: &[&str]| super::parse_start_target_opt(items.iter().map(|s| s.to_string()));
+        assert!(none(&[]).is_none());
+        assert!(none(&["--new-window"]).is_none());
+        assert!(none(&["/e"]).is_none());
+        assert_eq!(none(&["--new-window", r"D:\x"]).map(|t| t.0), Some(PathBuf::from(r"D:\x")));
     }
 
     #[test]

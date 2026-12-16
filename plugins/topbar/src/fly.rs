@@ -1833,10 +1833,23 @@ pub fn toggle(k: Kind) {
 
 // ---------- actions ----------
 
+/// Room kept at the right end of a slider row for its number (logical px).
+const VAL_W: i32 = 40;
+
+/// The x range the knob's centre moves over: the same numbers paint the track and read the pointer, so the knob is under
+/// the pointer, the left end is 0 and the right end is 100.
+fn track_span(rc: RECT) -> (i32, i32) { (rc.left + sc(10), (rc.right - sc(10) - sc(VAL_W)).max(rc.left + sc(11))) }
+
+/// Pointer x -> whole percent, 0..=100.
+fn percent_at(x: i32, rc: RECT) -> i32 {
+    let (l, rr) = track_span(rc);
+    (((x - l) as f32 / (rr - l) as f32).clamp(0.0, 1.0) * 100.0).round() as i32
+}
+
 unsafe fn slide(a: Act, x: i32, rect: RECT) {
-    let f = ((x - rect.left - sc(8)) as f32 / (rect.right - rect.left - sc(16)) as f32).clamp(0.0, 1.0);
+    let f = percent_at(x, rect) as f32 / 100.0;
     if a == Act::VolSlide {
-        set_volume((f * 100.0).round() as i32);
+        set_volume(percent_at(x, rect));
     } else {
         BRIGHT.set(((f * 100.0) as i32).max(1));
     }
@@ -2176,7 +2189,7 @@ pub use winrust_common::power::sleep_now;
 
 /// A slider: a thick rounded track filled in the accent up to `frac`, and a white knob with a soft shadow.
 unsafe fn track(dc: HDC, rc: RECT, frac: f32) {
-    let (l, rr, m, th) = (rc.left + sc(10), rc.right - sc(10), (rc.top + rc.bottom) / 2, sc(3));
+    let ((l, rr), m, th) = (track_span(rc), (rc.top + rc.bottom) / 2, sc(3));
     fill(dc, RECT { left: l, top: m - th, right: rr, bottom: m + th }, mix(card(), pal().text, 0.12), 2 * th);
     let x = l + ((rr - l) as f32 * frac.clamp(0.0, 1.0)) as i32;
     fill(dc, RECT { left: l, top: m - th, right: x.max(l + 2 * th), bottom: m + th }, pal().accent, 2 * th);
@@ -2369,13 +2382,20 @@ unsafe fn paint(hw: HWND, k: Kind) {
             if b >= 0 {
                 SelectObject(dc, f_glyph);
                 text(dc, "\u{E706}", r(24, y, 60, y + 40), mix(pal().dim, pal().text, 0.5), DT_CENTER);
-                track(dc, rs.iter().find(|(_, a)| *a == Act::BrightSlide).unwrap().0, b as f32 / 100.0);
+                let brc = rs.iter().find(|(_, a)| *a == Act::BrightSlide).unwrap().0;
+                track(dc, brc, b as f32 / 100.0);
+                SelectObject(dc, f_semi);
+                text(dc, &b.to_string(), RECT { left: brc.right - sc(VAL_W), ..brc }, pal().text, DT_RIGHT);
                 y += 44;
             }
             g(Act::Mute, r(24, y + 2, 60, y + 38), card, mix(card, pal().text, 0.08), sc(36));
             SelectObject(dc, f_glyph);
             text(dc, if muted || vol == 0 { "\u{E74F}" } else { "\u{E767}" }, r(24, y, 60, y + 40), if muted { BAD } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
-            track(dc, rs.iter().find(|(_, a)| *a == Act::VolSlide).unwrap().0, if muted { 0.0 } else { vol.max(0) as f32 / 100.0 });
+            let vrc = rs.iter().find(|(_, a)| *a == Act::VolSlide).unwrap().0;
+            let shown = if muted { 0 } else { vol.clamp(0, 100) };
+            track(dc, vrc, shown as f32 / 100.0);
+            SelectObject(dc, f_semi);
+            text(dc, &shown.to_string(), RECT { left: vrc.right - sc(VAL_W), ..vrc }, pal().text, DT_RIGHT);
             let row = rs.iter().find(|(_, a)| *a == Act::Outputs).unwrap().0;
             g(Act::Outputs, row, card, mix(card, pal().text, 0.08), sc(12));
             SelectObject(dc, f_txt);
@@ -3099,6 +3119,27 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     set_brightness(BRIGHT.get());
                 }
             }
+        }
+        // the volume slider moves one percent per wheel notch (the wheel's coordinates are screen ones)
+        WM_MOUSEWHEEL if k == Kind::Quick => {
+            let mut at = POINT { x: (lp & 0xffff) as i16 as i32, y: (lp >> 16) as i16 as i32 };
+            ScreenToClient(hw, &mut at);
+            if matches!(act_at(k, at.x, at.y), Some((_, Act::VolSlide | Act::Mute))) {
+                add_volume(if (wp >> 16) as i16 > 0 { 1 } else { -1 });
+                InvalidateRect(hw, null(), 0);
+            }
+        }
+        // arrows: one percent; PageUp / PageDown: ten; Home / End: 0 and 100
+        WM_KEYDOWN if k == Kind::Quick && matches!(wp as u16, 0x25..=0x28 | 0x21 | 0x22 | 0x24 | 0x23) => {
+            match wp as u16 {
+                0x25 | 0x28 => add_volume(-1),
+                0x26 | 0x27 => add_volume(1),
+                0x21 => add_volume(10),
+                0x22 => add_volume(-10),
+                0x24 => set_volume(0),
+                _ => set_volume(100),
+            }
+            InvalidateRect(hw, null(), 0);
         }
         WM_MOUSEWHEEL => {
             if k == Kind::Start {
