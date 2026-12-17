@@ -31,6 +31,7 @@ const SEARCH: i32 = 5;
 const VIEW: i32 = 6;
 const PLUS: i32 = 7;
 const MORE: i32 = 8; // the folder menu
+const TABLIST: i32 = 9; // tab search, right of the "+"
 const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 command buttons)
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
 const TAB: i32 = 100; // + index
@@ -39,6 +40,9 @@ const CRUMB: i32 = 400; // + index: a part of the path in the address pill
 
 thread_local! {
     static CRUMBS: RefCell<Vec<(RECT, PathBuf)>> = const { RefCell::new(Vec::new()) }; // where each path part was painted
+    static SCROLL: Cell<i32> = const { Cell::new(0) }; // px the tab bar is slid to the left
+    static SHOWN: Cell<(usize, usize, i32)> = const { Cell::new((usize::MAX, 0, 0)) }; // (active, tabs, width) last brought into view
+    static DRAG: Cell<Option<(usize, i32, bool)>> = const { Cell::new(None) }; // pressed tab: (index, press x, moved)
     static SEARCHING: RefCell<Option<String>> = const { RefCell::new(None) }; // the list shows hits for this query
 }
 
@@ -462,17 +466,22 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 
 // ---------- layout and hit testing ----------
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
+struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, strip: RECT, list: RECT, scroll: i32, max_scroll: i32, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
 fn layout(cw: i32, n: usize) -> Layout {
     let (ty0, ty1) = (sc(8), sc(36));
-    let tw = ((cw - sc(12) * 2 - sc(36)) / n.max(1) as i32 - sc(4)).clamp(sc(90), sc(220));
-    let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = sc(12) + i * (tw + sc(4)); rc(l, ty0, l + tw, ty1) }).collect();
+    let room = (cw - sc(12) * 2 - sc(30) * 2).max(sc(90)); // left of "+" and the tab search button
+    let tw = (room / n.max(1) as i32 - sc(4)).clamp(sc(90), sc(220));
+    let max_scroll = (n as i32 * (tw + sc(4)) - room).max(0);
+    let scroll = SCROLL.get().clamp(0, max_scroll);
+    let strip = rc(sc(12), ty0, sc(12) + room, ty1);
+    let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = sc(12) + i * (tw + sc(4)) - scroll; rc(l, ty0, l + tw, ty1) }).collect();
     let close = tabs.iter().map(|t| rc(t.right - sc(26), (t.top + t.bottom) / 2 - sc(10), t.right - sc(6), (t.top + t.bottom) / 2 + sc(10))).collect();
-    let px = tabs.last().map_or(sc(12), |t| t.right + sc(4));
+    let px = tabs.last().map_or(sc(12), |t| (t.right + sc(4)).min(strip.right + sc(2)));
     let plus = rc(px, ty0 + sc(2), px + sc(26), ty1 - sc(2));
+    let list = rc(plus.right + sc(2), plus.top, plus.right + sc(28), plus.bottom);
     let (by0, by1, bs) = (sc(44), sc(80), sc(36));
     let btn = |i: i32| rc(sc(12) + i * (bs + sc(4)), by0, sc(12) + i * (bs + sc(4)) + bs, by1);
     let more = rc(cw - sc(12) - bs, by0, cw - sc(12), by1);
@@ -483,7 +492,7 @@ fn layout(cw: i32, n: usize) -> Layout {
     let drives = ST.with(|s| s.try_borrow().is_ok_and(|s| this_pc(&s.dir)));
     let cmds: Vec<RECT> = if cw >= sc(900) && !drives { (4..9).map(btn).collect() } else { vec![] };
     let pill = rc(cmds.last().unwrap_or(&reload).right + sc(8), by0, search.left - sc(8), by1);
-    Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, more, cmds }
+    Layout { tabs, close, strip, list, scroll, max_scroll, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, more, cmds }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
@@ -493,13 +502,50 @@ pub unsafe fn tab_at(chrome: HWND, x: i32, y: i32) -> Option<usize> {
     let mut r: RECT = std::mem::zeroed();
     GetClientRect(chrome, &mut r);
     let n = ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len()));
-    layout(r.right, n).tabs.iter().position(|t| inside(t, x, y))
+    let l = layout(r.right, n);
+    if !inside(&l.strip, x, y) { return None; }
+    l.tabs.iter().position(|t| inside(t, x, y))
 }
 
+/// Slides the tab bar by `by` px; the shown tab does not change.
+pub unsafe fn scroll_tabs(chrome: HWND, by: i32) {
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(chrome, &mut r);
+    let n = ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len()));
+    let l = layout(r.right, n);
+    SCROLL.set((l.scroll + by).clamp(0, l.max_scroll));
+    InvalidateRect(chrome, ptr::null(), 0);
+}
+
+/// Slides the bar just enough for tab `i` to be seen whole.
+fn reveal(cw: i32, n: usize, i: usize) {
+    let l = layout(cw, n);
+    let Some(t) = l.tabs.get(i) else { return };
+    let by = if t.left < l.strip.left { t.left - l.strip.left } else if t.right > l.strip.right { t.right - l.strip.right } else { 0 };
+    SCROLL.set((l.scroll + by).clamp(0, l.max_scroll));
+}
+
+/// The tab moved to place `i` by a key: keep it in sight.
+pub fn repaint_tabs_at(i: usize) {
+    let (chrome, n) = ST.with(|c| c.try_borrow().map_or((ptr::null_mut(), 0), |s| (s.tab, s.tabs.len())));
+    if chrome.is_null() { return; }
+    unsafe {
+        let mut r: RECT = std::mem::zeroed();
+        GetClientRect(chrome, &mut r);
+        reveal(r.right, n, i);
+        InvalidateRect(chrome, ptr::null(), 0);
+    }
+}
+
+/// status_dirty for callers outside an unsafe block.
+pub fn status_dirty_safe(h: HWND) { unsafe { status_dirty(h) } }
+
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
-    for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
-    for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
-    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (VIEW, &l.view), (MORE, &l.more), (PLUS, &l.plus)] {
+    if inside(&l.strip, x, y) {
+        for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
+        for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
+    }
+    for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (VIEW, &l.view), (MORE, &l.more), (PLUS, &l.plus), (TABLIST, &l.list)] {
         if inside(r, x, y) { return k; }
     }
     for (i, r) in l.cmds.iter().enumerate() { if inside(r, x, y) { return CMD + i as i32; } }
@@ -597,12 +643,17 @@ unsafe fn paint_chrome(hwnd: HWND) {
     DeleteObject(bg);
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
     SetBkMode(dc, TRANSPARENT as i32);
+    // another tab came to the front (or tabs / width changed): bring it into view, else leave the bar where it was slid
+    let now_shown = (active, labels.len(), cr.right);
+    if SHOWN.replace(now_shown) != now_shown && DRAG.get().is_none() { reveal(cr.right, labels.len(), active); }
     let l = layout(cr.right, labels.len());
     let hot = HOT.get();
     let (f_txt, f_glyph, f_small) = (font(13, 400, ui_face()) as HFONT, font(16, 400, winrust_common::style::icon_face()) as HFONT, font(12, 400, winrust_common::style::icon_face()) as HFONT);
     let of = SelectObject(dc, f_txt);
 
     // tabs
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, l.strip.left, l.strip.top, l.strip.right, l.strip.bottom);
     for (i, t) in l.tabs.iter().enumerate() {
         let on = i == active;
         let (th, ta) = (hv(TAB + i as i32, hot == TAB + i as i32 || hot == CLOSE + i as i32), hv(1000 + i as i32, on));
@@ -618,9 +669,13 @@ unsafe fn paint_chrome(hwnd: HWND) {
             text(dc, "\u{E711}", c, mix(pal().dim, pal().text, if hot == CLOSE + i as i32 { 1.0 } else { 0.4 }), DT_CENTER);
         }
     }
+    RestoreDC(dc, saved);
     glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS);
+    glow(dc, TABLIST, l.list, pal().bg, pal().hover, sc(6), hot == TABLIST);
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
+    // accent when some tabs are out of sight
+    text(dc, "\u{E70D}", l.list, if l.max_scroll > 0 { pal().accent } else { pal().dim }, DT_CENTER);
 
     // toolbar buttons
     SelectObject(dc, f_glyph);
@@ -768,6 +823,16 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_SIZE => { place_edit(h); InvalidateRect(h, ptr::null(), 0); } // the pill and the tabs re-flow: repaint it all
         WM_TIMER if wp == 4 => { InvalidateRect(h, ptr::null(), 0); }
         WM_MOUSEMOVE => {
+            if let Some((from, x0, moved)) = DRAG.get() && GetCapture() == h && (moved || (x - x0).abs() > sc(8)) {
+                let l = layout_now();
+                if x < l.strip.left { scroll_tabs(h, -sc(16)); } else if x > l.strip.right { scroll_tabs(h, sc(16)); }
+                let l = layout_now();
+                let to = l.tabs.iter().position(|t| x < t.right).unwrap_or(l.tabs.len().saturating_sub(1));
+                if to != from { SendMessageW(GetParent(h), WM_UI, 41, (from << 16 | to) as isize); }
+                DRAG.set(Some((to, x0, true)));
+                InvalidateRect(h, ptr::null(), 0);
+                return 0;
+            }
             let k = match hit(&layout_now(), x, y) { NONE => crumb_at(x, y).map_or(NONE, |i| CRUMB + i as i32), k => k };
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
@@ -777,9 +842,18 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             HOT.set(NONE);
             InvalidateRect(h, ptr::null(), 0);
         }
+        // a click shows the tab when the button comes up; a drag only moves it
+        WM_LBUTTONUP => {
+            if let Some((i, _, moved)) = DRAG.take() {
+                ReleaseCapture();
+                if !moved { PostMessageW(GetParent(h), WM_UI, 1, i as isize); }
+            }
+        }
+        WM_CAPTURECHANGED => { DRAG.set(None); }
         WM_RBUTTONUP => {
             // a tab (or its close button): its menu
             let k = hit(&layout_now(), x, y);
+            if k == SEARCH { PostMessageW(GetParent(h), WM_UI, 24, 0); return 0; } // the search scope
             let tab = if (CLOSE..CRUMB).contains(&k) { Some(k - CLOSE) } else if (TAB..CLOSE).contains(&k) { Some(k - TAB) } else { None };
             if let Some(i) = tab { PostMessageW(GetParent(h), WM_UI, 40, i as isize); }
         }
@@ -802,10 +876,15 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
             let (act, idx) = match k {
-                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), PLUS => (3, 0),
+                k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), PLUS => (3, 0), TABLIST => (42, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
             };
+            if m == WM_LBUTTONDOWN && act == 1 {
+                DRAG.set(Some((idx as usize, x, false)));
+                SetCapture(h);
+                return 0;
+            }
             PostMessageW(GetParent(h), WM_UI, act, idx);
         }
         WM_COMMAND if (wp >> 16) == 0x0100 || (wp >> 16) == 0x0200 => {

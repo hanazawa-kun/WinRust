@@ -2,6 +2,7 @@
 //! sort, what opens pictures and .zip files) and the saved session (the open tabs and the active one). Plain text files in
 //! %APPDATA%\rust-explorer: `settings.txt` (`key=value` lines) and `session.txt` (`active=N`, then one `tab=path` line per tab).
 use std::{fs, path::{Path, PathBuf}, sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering::Relaxed}};
+use crate::{finder::Scope, folder_view::View};
 
 pub const THUMB_MIN: i32 = 48;
 pub const THUMB_MAX: i32 = 256;
@@ -21,6 +22,15 @@ static THUMB_VIEW: AtomicBool = AtomicBool::new(false);
 /// Natural sort order of names (file2 before file10): on unless it is switched off.
 static NATURAL: AtomicBool = AtomicBool::new(true);
 static OPEN: AtomicU8 = AtomicU8::new(0);
+/// Hidden files and folders are listed: on unless it is switched off (Ctrl+H).
+static HIDDEN: AtomicBool = AtomicBool::new(true);
+/// Every folder keeps its own sort order and view (folder_view.rs).
+static REMEMBER: AtomicBool = AtomicBool::new(true);
+/// The default sort of a folder: column (0 name, 1 modified, 2 type, 3 size) and direction. The default view is THUMB_VIEW.
+static DEF_COL: AtomicU8 = AtomicU8::new(0);
+static DEF_ASC: AtomicBool = AtomicBool::new(true);
+/// finder::Scope as a number: 0 the folder and below (default), 1 this folder only, 2 every drive.
+static SCOPE: AtomicU8 = AtomicU8::new(0);
 
 /// What a double click / Enter does with the kinds of files rust-explorer can show itself (pictures in the photo viewer,
 /// .zip as a folder).
@@ -60,7 +70,21 @@ pub fn set_thumb_size(v: i32) { THUMB.store(clamp_thumb(v), Relaxed); save(); }
 pub fn set_label_lines(v: i32) { LINES.store(v.clamp(1, 2), Relaxed); save(); }
 pub fn set_row_height(v: i32) { ROW.store(if ROW_HEIGHTS.contains(&v) { v } else { ROW_DEFAULT }, Relaxed); save(); }
 pub fn set_restore_session(on: bool) { RESTORE.store(on, Relaxed); save(); }
-pub fn set_thumb_view(on: bool) { if THUMB_VIEW.swap(on, Relaxed) != on { save(); } }
+pub fn show_hidden() -> bool { HIDDEN.load(Relaxed) }
+pub fn set_show_hidden(on: bool) { HIDDEN.store(on, Relaxed); save(); }
+pub fn remember_views() -> bool { REMEMBER.load(Relaxed) }
+pub fn set_remember_views(on: bool) { REMEMBER.store(on, Relaxed); save(); }
+pub fn default_view() -> View { View { col: DEF_COL.load(Relaxed) as usize, asc: DEF_ASC.load(Relaxed), thumbs: thumb_view() } }
+pub fn set_default_view(v: View) {
+    DEF_COL.store(v.col.min(3) as u8, Relaxed);
+    DEF_ASC.store(v.asc, Relaxed);
+    THUMB_VIEW.store(v.thumbs, Relaxed);
+    save();
+}
+pub fn search_scope() -> Scope { Scope::from_u8(SCOPE.load(Relaxed)) }
+pub fn set_search_scope(s: Scope) { SCOPE.store(s as u8, Relaxed); save(); }
+/// False for a settings file written before the default sort existed.
+pub fn has_default_sort() -> bool { fs::read_to_string(settings_file()).is_ok_and(|t| t.contains("defcol=")) }
 pub fn set_natural_sort(on: bool) { NATURAL.store(on, Relaxed); save(); }
 pub fn set_open_mode(m: OpenMode) { OPEN.store(m as u8, Relaxed); save(); }
 
@@ -72,14 +96,21 @@ pub fn reset() {
     RESTORE.store(true, Relaxed);
     NATURAL.store(true, Relaxed);
     OPEN.store(OpenMode::Auto as u8, Relaxed);
+    HIDDEN.store(true, Relaxed);
+    REMEMBER.store(true, Relaxed);
+    DEF_COL.store(0, Relaxed);
+    DEF_ASC.store(true, Relaxed);
+    THUMB_VIEW.store(false, Relaxed);
+    SCOPE.store(0, Relaxed);
     save();
 }
 
 fn render() -> String {
     format!(
-        "thumb={}\nlines={}\nrows={}\nrestore={}\nview={}\nnatural={}\nopen={}\n",
+        "thumb={}\nlines={}\nrows={}\nrestore={}\nview={}\nnatural={}\nopen={}\nhidden={}\nremember={}\ndefcol={}\ndefasc={}\nscope={}\n",
         thumb_size(), label_lines(), row_height(), u8::from(restore_session()), if thumb_view() { "thumbs" } else { "details" },
-        u8::from(natural_sort()), open_mode().word()
+        u8::from(natural_sort()), open_mode().word(),
+        u8::from(show_hidden()), u8::from(remember_views()), DEF_COL.load(Relaxed), u8::from(DEF_ASC.load(Relaxed)), SCOPE.load(Relaxed)
     )
 }
 
@@ -96,6 +127,11 @@ fn apply(text: &str) {
             "view" => THUMB_VIEW.store(v == "thumbs", Relaxed),
             "natural" => NATURAL.store(v != "0", Relaxed),
             "open" => OPEN.store(OpenMode::parse(v) as u8, Relaxed),
+            "hidden" => HIDDEN.store(v != "0", Relaxed),
+            "remember" => REMEMBER.store(v != "0", Relaxed),
+            "defcol" => if let Ok(n) = v.parse::<u8>() { DEF_COL.store(n.min(3), Relaxed) },
+            "defasc" => DEF_ASC.store(v != "0", Relaxed),
+            "scope" => if let Ok(n) = v.parse::<u8>() { SCOPE.store(n.min(2), Relaxed) },
             _ => {}
         }
     }
@@ -130,7 +166,7 @@ pub fn render_session(tabs: &[PathBuf], active: usize) -> String {
 }
 
 /// More tabs than this in a session file is junk (or a runaway): the rest is ignored rather than opened.
-pub const MAX_SESSION_TABS: usize = 40;
+pub const MAX_SESSION_TABS: usize = 100;
 
 pub fn parse_session(text: &str) -> Option<(Vec<PathBuf>, usize)> {
     let mut active = 0usize;

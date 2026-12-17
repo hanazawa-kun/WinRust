@@ -32,6 +32,10 @@ mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod pins;
 mod settings; // thumbnail size, label lines, row height, restore-last-session; the saved tabs
+mod folder_view; // the sort order and view each folder was left in
+mod finder; // search on background threads, scoped to the tab's folder by default
+mod tabio; // export / import of the tab paths as plain text
+mod tabsearch; // Ctrl+P: find a tab by its full path
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 mod desk_icons; // high-DPI shell icons (SHIL_EXTRALARGE / SHIL_JUMBO) and drag ghost bitmaps
 mod desk_alpha; // unified 32-bit ARGB dirty-rect desktop compositor (live wallpapers + static)
@@ -91,9 +95,8 @@ fn save_place(h: HWND) {
     let f = place_file();
     let _ = fs::create_dir_all(f.parent().unwrap_or(&f));
     let _ = fs::write(f, format!("{} {} {} {} {}", if wp.showCmd == SW_SHOWMAXIMIZED as u32 { "max" } else { "normal" }, r.left, r.top, r.right, r.bottom));
-    let _ = fs::write(sort_file(), format!("{} {}", SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed) as u8));
 }
-/// The file manager's sort order: %APPDATA%\rust-explorer\sort.txt, `column ascending` (columns of sort_rows, 1 = ascending).
+/// The last sort order of older versions: %APPDATA%\rust-explorer\sort.txt, read once as the first default sort.
 fn sort_file() -> PathBuf { place_file().with_file_name("sort.txt") }
 fn parse_sort(s: &str) -> Option<(usize, bool)> {
     let (c, a) = s.trim().split_once(' ')?;
@@ -218,7 +221,6 @@ thread_local! {
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
-static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false); // Ctrl+H
 static NAV: AtomicBool = AtomicBool::new(false); // loading from the back / forward trail: do not record it again
 const WM_NAV: u32 = WM_APP + 3; // wp: 1 back, 2 forward, 3 properties, 4 up (sent from the message loop for Alt+key)
 const WM_DESKCHANGED: u32 = WM_APP + 9; // something appeared or vanished on the desktop
@@ -241,6 +243,7 @@ const WM_DIRSIZE: u32 = WM_APP + 7; // folder-size worker -> UI: wp = Box<(era, 
 const WM_SELECT: u32 = WM_APP + 8; // wp = Box<String>: the row to select once the window is up (started with /select)
 const WM_TAB: u32 = WM_APP + 10; // wp = Box<String>: "folder\0file to select" from another rust-explorer that gave way to this window
 const TAB_MAGIC: usize = 0x5258_5441; // WM_COPYDATA's dwData for it
+const WM_FOUND: u32 = WM_APP + 11; // search threads -> UI: wp = Box<finder::Batch>
 const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<Option<String>> (the error, if any)
 
 fn row(name: String, m: Option<&fs::Metadata>) -> Row {
@@ -834,7 +837,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::item(menu, 1, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"), false);
         menu::submenu(menu, "\u{E713}", t!("Параметры", "Settings"), settings_menu());
         let id = menu::track(h, menu);
-        if id == 1 { ui::nav_refresh(); reload(h); } else if (50..=71).contains(&id) { settings_action(h, id); }
+        if id == 1 { ui::nav_refresh(); reload(h); } else if (50..=91).contains(&id) { settings_action(h, id); }
         return;
     }
     let m = CreatePopupMenu();
@@ -870,7 +873,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::submenu(m, "\u{E8CB}", t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式"), sort);
         menu::item(m, 15, "\u{E91B}", t!("Предпросмотр при наведении", "Preview on hover", ja: "ポイントしてプレビュー", pt: "Pré-visualizar ao passar o mouse", zh: "悬停预览", es: "Vista previa al pasar el ratón", de: "Vorschau beim Zeigen", fr: "Aperçu au survol", tr: "Üzerine gelince önizle", tw: "游標懸停預覽"), !preview::off_marker().exists());
         // the same switch as Ctrl+H, here because nobody finds the shortcut (#264)
-        menu::item(m, 16, "\u{E7B3}", t!("Скрытые элементы", "Hidden items", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目", es: "Elementos ocultos", de: "Ausgeblendete Elemente", fr: "Éléments masqués", tr: "Gizli öğeler", tw: "隱藏的項目"), SHOW_HIDDEN.load(Relaxed));
+        menu::item(m, 16, "\u{E7B3}", t!("Скрытые элементы", "Hidden items", ja: "隠しファイル", pt: "Itens ocultos", zh: "隐藏的项目", es: "Elementos ocultos", de: "Ausgeblendete Elemente", fr: "Éléments masqués", tr: "Gizli öğeler", tw: "隱藏的項目"), settings::show_hidden());
         menu::item(m, 13, "\u{E81C}", t!("Группировать по дате", "Group by date", ja: "日付でグループ化", pt: "Agrupar por data", zh: "按日期分组", es: "Agrupar por fecha", de: "Nach Datum gruppieren", fr: "Grouper par date", tr: "Tarihe göre grupla", tw: "依日期分組"), group_on());
         menu::item(m, 32, "\u{E737}", t!("Все папки в одном окне", "All folders in one window", ja: "すべてのフォルダーを 1 つのウィンドウで", pt: "Todas as pastas em uma janela", zh: "所有文件夹使用同一窗口", es: "Todas las carpetas en una ventana", de: "Alle Ordner in einem Fenster", fr: "Tous les dossiers dans une seule fenêtre", tr: "Tüm klasörler tek pencerede", tw: "所有資料夾使用同一視窗"), single_marker().exists());
         menu::submenu(m, "\u{E713}", t!("Параметры", "Settings"), settings_menu());
@@ -906,12 +909,12 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     match id {
         7 => return set_icons_hidden(!icons_hidden()), // the list is still filled: no reload (#267)
         44 => return flip_marker(&desktop_menu_theme()),
-        16 => { SHOW_HIDDEN.fetch_xor(true, Relaxed); } // the reload below lists them
+        16 => settings::set_show_hidden(!settings::show_hidden()), // the reload below lists them
         17 => open_cmd(&dir),
         33 | 34 => return open_admin(h, &dir, id == 34),
         35 => return winrust_common::settings::open("ms-settings:display"),
         36 => return winrust_common::settings::open("ms-settings:personalization"),
-        50..=71 => return settings_action(h, id),
+        50..=91 => return settings_action(h, id),
         20..=23 => SORT_COL.store(id as usize - 20, Relaxed), // the reload below sorts again
         30 | 31 => SORT_ASC.store(id == 30, Relaxed),
         13 => flip_marker(&group_marker()),
@@ -953,6 +956,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         5 => properties(&dir),
         _ => {}
     }
+    if matches!(id, 20..=23 | 30 | 31) { remember_view(); } // before the reload, which reads it back
     if id != 0 { reload(h); }
 }
 
@@ -1228,7 +1232,7 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
         let Ok(rd) = fs::read_dir(d) else { if n == 0 { return None } else { continue } };
         for e in rd.flatten() {
             let m = e.metadata().ok();
-            if (desk() || !SHOW_HIDDEN.load(Relaxed)) && m.as_ref().is_some_and(|m| m.file_attributes() & 2 != 0) { continue; } // FILE_ATTRIBUTE_HIDDEN
+            if (desk() || !settings::show_hidden()) && m.as_ref().is_some_and(|m| m.file_attributes() & 2 != 0) { continue; } // FILE_ATTRIBUTE_HIDDEN
             let name = if n == 0 { e.file_name().to_string_lossy().into_owned() } else { e.path().to_string_lossy().into_owned() };
             rows.push(row(name, m.as_ref()));
         }
@@ -1312,13 +1316,42 @@ fn tops_restore(list: HWND, dir: &Path, n: usize) {
     put(list, LVM_ENSUREVISIBLE, (top + per - 1).min(n - 1), 0); // the last row of that page in view puts `top` at the top
 }
 
+fn current_view() -> folder_view::View {
+    folder_view::View { col: SORT_COL.load(Relaxed), asc: SORT_ASC.load(Relaxed), thumbs: ST.with_borrow(|st| st.thumbs) }
+}
+
+/// What `dir` was left in, else the default of the Settings menu.
+fn view_of(dir: &Path) -> folder_view::View {
+    settings::remember_views().then(|| folder_view::lookup(dir)).flatten().unwrap_or_else(settings::default_view)
+}
+
+/// Makes `v` the sort order and view in use (the list itself follows in list_view).
+fn use_view(v: folder_view::View) {
+    SORT_COL.store(v.col, Relaxed);
+    SORT_ASC.store(v.asc, Relaxed);
+    THUMBS.store(v.thumbs, Relaxed);
+    ST.with_borrow_mut(|st| st.thumbs = v.thumbs);
+}
+
+/// The sort or view was changed by hand: it belongs to this folder.
+fn remember_view() {
+    let dir = cur_dir();
+    if !desk() && settings::remember_views() && !ui::searching() && !this_pc(&dir) { folder_view::remember(&dir, current_view()); }
+}
+
 fn load(h: HWND, dir: PathBuf) {
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
-    let Some(rows) = rows_of(&dir) else { return };
+    let (same, left, list) = ST.with_borrow(|st| (st.dir == dir, st.dir.clone(), st.list)); // a reload keeps the scroll (#281)
+    let quiet = !desk() && !same;
+    if quiet { tops_remember(list, left); } // before the view of the next folder replaces this one
+    let before = current_view();
+    // another folder, or back from search results: the folder's own sort and view
+    if !desk() && (!same || ui::searching()) && !this_pc(&dir) { use_view(view_of(&dir)); }
+    let Some(rows) = rows_of(&dir) else { use_view(before); return };
+    finder::cancel();
     SEEN_CHANGE.set(seen);
     let title = address_text(&dir);
     if !desk() { set_text_if_changed(h, &title); } // the same title again would still repaint the caption
-    let (same, left) = ST.with_borrow(|st| (st.dir == dir, st.dir.clone())); // a reload keeps the scroll (#281)
     let (list, tab, edit, active, n) = ST.with_borrow_mut(|st| {
         if let Some(t) = st.tabs.get_mut(st.active) { *t = dir.clone(); }
         st.dir = dir.clone(); st.rows = rows;
@@ -1329,8 +1362,7 @@ fn load(h: HWND, dir: PathBuf) {
     shellwin::navigated(&dir);
     ui::set_search(None); // a folder again: the pill shows its path
     // another folder: the list is rebuilt out of sight and painted once, so a tab click or a click on a folder does not flash
-    let quiet = !desk() && !same;
-    if quiet { tops_remember(list, left); put(list, WM_SETREDRAW, 0, 0); }
+    if quiet { put(list, WM_SETREDRAW, 0, 0); }
     if !desk() { list_view(list, this_pc(&dir)); ui::place_edit(tab); }
     tab_text(tab, active, &label(&dir), false);
     ui::nav_dirty(); // the pane highlights where we are
@@ -1348,6 +1380,11 @@ fn load(h: HWND, dir: PathBuf) {
         tops_restore(list, &dir, n);
         put(list, WM_SETREDRAW, 1, 0);
         unsafe { InvalidateRect(list, ptr::null(), 1) };
+    }
+    if !desk() {
+        // the sort arrow and the status line follow a folder with another sort order
+        unsafe { InvalidateRect(put(list, LVM_GETHEADER, 0, 0) as HWND, ptr::null(), 1) };
+        ui::status_dirty_safe(h);
     }
     if !this_pc(&dir) {
         folder_sizes(h, dir, ST.with_borrow(|st| st.rows.iter().filter(|r| r.dir && !r.hdr).map(|r| r.name.clone()).collect()));
@@ -1378,43 +1415,128 @@ fn ask(d: char, q: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Fills the list with search hits from every drive's service. Rows hold absolute paths, so joining them
-/// onto the current dir still yields the right file. Blocks the UI for the duration of the query (fast).
+thread_local!(static QUERY: RefCell<String> = const { RefCell::new(String::new()) });
+
+fn scope_label(s: finder::Scope) -> &'static str {
+    match s {
+        finder::Scope::Tree => t!("Эта папка и подпапки", "This folder and subfolders"),
+        finder::Scope::Here => t!("Только эта папка", "This folder only"),
+        finder::Scope::Drives => t!("Все диски", "All drives"),
+    }
+}
+
+/// Fills the list with the hits for `q` in the chosen scope. The walk runs on background threads (finder.rs) and the hits
+/// arrive as WM_FOUND. Rows hold absolute paths, so joining them onto the current dir still yields the right file.
 /// Never call with ST borrowed.
 fn search(h: HWND, q: &str) {
-    let mut rows = vec![];
-    let mut more = String::new();
-    let mut indexed = false; // some drive had a rust-search service
-    for d in 'A'..='Z' {
-        let Some(reply) = ask(d, q) else { continue };
-        indexed = true;
-        for line in reply.lines() {
-            if line.starts_with("... ") { more = format!(", {}", line.trim_start_matches("... ")); continue; }
-            let m = fs::metadata(line).ok();
-            rows.push(row(line.to_string(), m.as_ref()));
-        }
-    }
-    if !indexed {
-        // no rust-search installed: look through the current folder and below instead
-        let (local, cut, flipped) = local_search(&cur_dir(), q);
-        if flipped { more = tf!(" для «{}»", " for \u{201C}{}\u{201D}", ja: "「{}」として", pt: " para \u{201C}{}\u{201D}", zh: "（按「{}」）", es: " para «{}»", de: " für „{}“", fr: " pour « {} »", tr: "  “{}” için", flip_layout(q)); } // typed in the wrong layout: shown what was meant
-        rows = local;
-        if cut { more += t!(", остановлено: уточните запрос", ", stopped early: narrow the search", ja: "、中断: 検索範囲を狭めてください", pt: ", interrompido: refine a pesquisa", zh: "，已提前停止：请缩小搜索范围", es: ", se detuvo antes: afina la búsqueda", de: ", vorzeitig beendet: Suche eingrenzen", fr: ", arrêtée prématurément : affinez la recherche", tr: " , erken durduruldu: aramayı daralt"); }
-    }
-    let n = rows.len();
-    let where_ = if indexed { "" } else { t!(" в этой папке", " in this folder", ja: "（このフォルダー内）", pt: " nesta pasta", zh: "（仅此文件夹）", es: " en esta carpeta", de: " in diesem Ordner", fr: " dans ce dossier", tr: "  bu klasörde") };
-    let title = if n == 0 {
-        tf!("поиск: {} - ничего не найдено{}{}", "search: {} - nothing{}{}", ja: "検索: {} - 見つかりません{}{}", pt: "pesquisa: {} - nada encontrado{}{}", zh: "搜索：{} - 无结果{}{}", es: "búsqueda: {} - nada{}{}", de: "Suche: {} - nichts gefunden{}{}", fr: "recherche : {} — aucun résultat{}{}", tr: "arama: {} - sonuç yok{}{}", q, where_, "")
-    } else {
-        tf!("поиск: {} - совпадений: {}{}{}", "search: {} - {} hits{}{}", ja: "検索: {} - {} 件{}{}", pt: "pesquisa: {} - {} resultados{}{}", zh: "搜索：{} - {} 个结果{}{}", es: "búsqueda: {} - {} resultados{}{}", de: "Suche: {} - {} Treffer{}{}", fr: "recherche : {} — {} résultats{}{}", tr: "arama: {} - {} sonuç{}{}", q, n, where_, more)
-    };
+    let dir = cur_dir();
+    let mut scope = settings::search_scope();
+    if this_pc(&dir) { scope = finder::Scope::Drives; } // This PC has no folder of its own
+    QUERY.set(q.to_string());
     ui::set_search(Some(q.to_string()));
-    unsafe { SetWindowTextW(h, w(&title).as_ptr()) };
-    let list = ST.with_borrow_mut(|st| { st.rows = rows; st.list });
+    let list = ST.with_borrow_mut(|st| { st.rows.clear(); st.list });
     list_view(list, false);
     reset_thumbs();
     put(list, LVM_DELETEALLITEMS, 0, 0);
-    put(list, LVM_SETITEMCOUNT, n, 0);
+    put(list, LVM_SETITEMCOUNT, 0, 0);
+    unsafe { InvalidateRect(ST.with_borrow(|st| st.tab), ptr::null(), 0) };
+    search_title(h, q, scope, None);
+    finder::start(h as isize, WM_FOUND, dir, q.to_string(), flip_layout(q), scope, settings::show_hidden());
+}
+
+/// done = None while it runs, else (stopped at the limit, other keyboard layout).
+fn search_title(h: HWND, q: &str, scope: finder::Scope, done: Option<(bool, bool)>) {
+    let n = ST.with_borrow(|st| st.rows.iter().filter(|r| !r.hdr).count());
+    let mut title = tf!("поиск: {} - совпадений: {}", "search: {} - {} hits", q, n);
+    title += &format!(" [{}]", scope_label(scope));
+    match done {
+        None => title += " \u{2026} (Esc)",
+        Some((cut, flipped)) => {
+            if flipped { title += &format!(" (\u{201C}{}\u{201D})", flip_layout(q)); } // typed in the wrong layout: shown what was meant
+            if cut { title += t!(", остановлено: уточните запрос", ", stopped early: narrow the search"); }
+        }
+    }
+    unsafe { SetWindowTextW(h, w(&title).as_ptr()) };
+    ui::status_dirty_safe(h);
+}
+
+/// A batch of hits from the search threads.
+fn found(h: HWND, batch: finder::Batch) {
+    if batch.run != finder::current() || !ui::searching() { return; }
+    let done = batch.done;
+    let (list, dir) = ST.with_borrow(|st| (st.list, st.dir.clone()));
+    let selected_paths = if done.is_some() { selected().2 } else { vec![] };
+    let n = ST.with_borrow_mut(|st| {
+        st.rows.extend(batch.hits.into_iter().map(|i| Row { name: i.path, dir: i.dir, size: i.size, time: i.time, icon: -1, thumb: -2, hdr: false }));
+        if done.is_some() {
+            // the hits came in the order the threads found them: now in the order of the view
+            st.rows.retain(|r| !r.hdr);
+            sort_rows(&mut st.rows, SORT_COL.load(Relaxed), SORT_ASC.load(Relaxed));
+            add_headers(&mut st.rows);
+            st.rows.iter_mut().filter(|r| !r.hdr).for_each(|r| r.thumb = -2);
+        }
+        st.rows.len()
+    });
+    if done.is_some() {
+        reset_thumbs();
+        select_paths(list, &dir, &selected_paths); // rows moved
+        put(list, LVM_SETITEMCOUNT, n, 2); // LVSICF_NOSCROLL
+        unsafe { InvalidateRect(list, ptr::null(), 1) };
+    } else {
+        put(list, LVM_SETITEMCOUNT, n, 1 | 2); // LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL
+    }
+    let scope = if this_pc(&dir) { finder::Scope::Drives } else { settings::search_scope() };
+    search_title(h, &QUERY.with_borrow(Clone::clone), scope, done);
+}
+
+/// Selects exactly the rows of `paths`.
+fn select_paths(list: HWND, dir: &Path, paths: &[PathBuf]) {
+    let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+    item.stateMask = LVIS_SELECTED;
+    put(list, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as isize);
+    if paths.is_empty() { return; }
+    let paths: std::collections::HashSet<&PathBuf> = paths.iter().collect();
+    let again: Vec<usize> = ST.with_borrow(|st| st.rows.iter().enumerate().filter(|(_, r)| !r.hdr && paths.contains(&dir.join(&r.name))).map(|(i, _)| i).collect());
+    item.state = LVIS_SELECTED;
+    for i in again { put(list, LVM_SETITEMSTATE, i, &item as *const _ as isize); }
+}
+
+/// A new scope; shown results are searched again in it.
+fn set_scope(h: HWND, s: finder::Scope) {
+    settings::set_search_scope(s);
+    if ui::searching() { let q = QUERY.with_borrow(Clone::clone); search(h, &q); }
+    if ui::asking() {
+        scope_hint();
+        // the hint is hidden once something is typed: the title names the scope too
+        unsafe { SetWindowTextW(h, w(&format!("{}: {}", t!("Поиск", "Search"), scope_label(s))).as_ptr()) };
+    }
+}
+
+/// The grey text of the empty search box names the scope.
+fn scope_hint() {
+    let edit = ST.with_borrow(|st| st.edit);
+    let hint = w(&format!("{}: {} (Tab \u{2192} {})", t!("Поиск", "Search"), scope_label(settings::search_scope()), scope_label(settings::search_scope().next())));
+    unsafe {
+        SendMessageW(edit, 0x1501, 1, hint.as_ptr() as isize); // EM_SETCUEBANNER, shown while focused too
+        InvalidateRect(edit, ptr::null(), 1);
+    }
+}
+
+fn scope_menu(h: HWND) {
+    unsafe {
+        let m = CreatePopupMenu();
+        scope_items(m);
+        let id = menu::track(h, m);
+        if id != 0 { settings_action(h, id); }
+    }
+}
+
+/// Ids 84..=86.
+unsafe fn scope_items(m: HMENU) {
+    let now = settings::search_scope();
+    for (k, s) in [finder::Scope::Tree, finder::Scope::Here, finder::Scope::Drives].into_iter().enumerate() {
+        unsafe { menu::item(m, 84 + k, "\u{E721}", scope_label(s), now == s) };
+    }
 }
 
 /// The same keys typed in the other layout (QWERTY <-> ЙЦУКЕН): "сфкпщ" -> "cargo", "ljrevtyns" -> "документы".
@@ -1422,31 +1544,6 @@ fn flip_layout(q: &str) -> String {
     let en: Vec<char> = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>~".chars().collect();
     let ru: Vec<char> = "йцукенгшщзхъфывапролджэячсмитьбюёЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮЁ".chars().collect();
     q.chars().map(|c| en.iter().position(|&x| x == c).map(|i| ru[i]).or_else(|| ru.iter().position(|&x| x == c).map(|i| en[i])).unwrap_or(c)).collect()
-}
-
-/// Files and folders under `dir` whose name contains `q` (any case), as rows with absolute names. Walks breadth-first and
-/// stops after LOCAL_MAX hits or LOCAL_MS so a search from C:\ cannot hang the window. The same walk also matches `q` typed
-/// in the other keyboard layout; those hits are used only when `q` itself found nothing.
-/// Returns (rows, stopped early, rows are for the other layout).
-/// shortcut: blocks the UI while it walks (up to LOCAL_MS); move to a thread if deeper searches are wanted.
-fn local_search(dir: &Path, q: &str) -> (Vec<Row>, bool, bool) {
-    const LOCAL_MAX: usize = 500;
-    const LOCAL_MS: u128 = 1500;
-    let (q, t0) = (q.to_lowercase(), std::time::Instant::now());
-    let alt = flip_layout(&q);
-    let (mut out, mut other, mut queue) = (vec![], vec![], std::collections::VecDeque::from([dir.to_path_buf()]));
-    let mut cut = false;
-    'walk: while let Some(d) = queue.pop_front() {
-        for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-            if out.len() >= LOCAL_MAX || t0.elapsed().as_millis() > LOCAL_MS { cut = true; break 'walk; }
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() && !ft.is_symlink() { queue.push_back(e.path()); } // no junction loops
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            let hit = |v: &mut Vec<Row>| v.push(row(e.path().to_string_lossy().into_owned(), e.metadata().ok().as_ref()));
-            if name.contains(&q) { hit(&mut out); } else if alt != q && other.len() < LOCAL_MAX && name.contains(&alt) { hit(&mut other); }
-        }
-    }
-    if out.is_empty() && !other.is_empty() { (other, cut, true) } else { (out, cut, false) }
 }
 
 /// The rows were replaced: pictures still being made for the old rows are dropped. The finished ones stay in THUMB_CACHE,
@@ -1558,15 +1655,7 @@ fn tab_reachable(p: &Path) -> bool {
 /// drive, makes Windows wait many seconds, and the start must not wait with it (a tab that did not answer in time is dropped).
 fn restore_session_tabs() -> Option<(Vec<PathBuf>, usize)> {
     let (tabs, active) = settings::read_session()?;
-    let (tx, rx) = std::sync::mpsc::channel();
-    for (i, p) in tabs.iter().enumerate() {
-        let (tx, p) = (tx.clone(), p.clone());
-        std::thread::spawn(move || { let _ = tx.send((i, tab_reachable(&p))); });
-    }
-    drop(tx);
-    let mut ok = vec![false; tabs.len()];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
-    while let Ok((i, good)) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) { ok[i] = good; }
+    let ok = reachable(&tabs);
     let mut kept: Vec<PathBuf> = Vec::new();
     let mut shown = 0;
     for (i, p) in tabs.into_iter().enumerate() {
@@ -1579,14 +1668,28 @@ fn restore_session_tabs() -> Option<(Vec<PathBuf>, usize)> {
     Some((kept, shown.min(last)))
 }
 
+/// Which of `tabs` can be opened now. Each is probed on a thread of its own with one shared deadline.
+fn reachable(tabs: &[PathBuf]) -> Vec<bool> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (i, p) in tabs.iter().enumerate() {
+        let (tx, p) = (tx.clone(), p.clone());
+        std::thread::spawn(move || { let _ = tx.send((i, tab_reachable(&p))); });
+    }
+    drop(tx);
+    let mut ok = vec![false; tabs.len()];
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2500);
+    while let Ok((i, good)) = rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) { ok[i] = good; }
+    ok
+}
+
 /// Shows the restored tabs. A tab whose folder cannot be read right now (no access, a drive that went away) is dropped, the
 /// next one is tried, and when none opens the window shows `start`: a tab that stays blank is never left behind.
 fn open_restored(h: HWND, tabs: Vec<PathBuf>, active: usize, start: PathBuf) {
     ST.with_borrow_mut(|st| { st.tabs = tabs; st.active = active; });
     loop {
         let (a, path) = ST.with_borrow(|st| (st.active, st.tabs[st.active].clone()));
-        load(h, path);
-        if ST.with_borrow(|st| !st.dir.as_os_str().is_empty()) { return; }
+        load(h, path.clone());
+        if ST.with_borrow(|st| st.dir == path) { return; }
         let left = ST.with_borrow_mut(|st| { st.tabs.remove(a); st.active = a.min(st.tabs.len().saturating_sub(1)); st.tabs.len() });
         if left == 0 {
             ST.with_borrow_mut(|st| { st.tabs = vec![PathBuf::new()]; st.active = 0; });
@@ -1699,6 +1802,61 @@ fn tab_close_right(h: HWND, from: usize) {
     for j in (from + 1..count).rev() { tab_close_at(h, j); }
 }
 
+/// The next (by > 0) or previous tab, round the ends.
+fn tab_step(h: HWND, by: isize) {
+    let next = ST.with_borrow(|st| (st.active as isize + by).rem_euclid(st.tabs.len().max(1) as isize) as usize);
+    tab_select(h, next);
+}
+
+/// The shown tab one place left (-1) or right (1).
+fn tab_shift(by: isize) {
+    let (i, n) = ST.with_borrow(|st| (st.active, st.tabs.len()));
+    if let Some(to) = i.checked_add_signed(by).filter(|&t| t < n) {
+        tab_move(i, to);
+        ui::repaint_tabs_at(to);
+    }
+}
+
+fn tabs_text() -> String { ST.with_borrow(|st| tabio::render(&st.tabs)) }
+
+fn tabs_export(h: HWND) {
+    let text = tabs_text();
+    let Some(file) = tabio::pick(h as _, true) else { return };
+    if let Err(e) = fs::write(&file, text) { warn(h, &e.to_string()); }
+}
+
+fn tabs_import_file(h: HWND) {
+    let Some(file) = tabio::pick(h as _, false) else { return };
+    // a list of paths is small: a huge file picked by mistake is not read
+    if fs::metadata(&file).is_ok_and(|m| m.len() > 1 << 20) { return warn(h, t!("Файл слишком большой", "The file is too large")); }
+    match fs::read(&file) { Ok(b) => tabs_import(h, &tabio::decode(&b)), Err(e) => warn(h, &e.to_string()) }
+}
+
+/// One tab per line. Asks whether the open tabs are replaced or kept; folders that cannot be opened are listed.
+fn tabs_import(h: HWND, text: &str) {
+    let mut paths = tabio::parse(text);
+    let over = paths.len().saturating_sub(settings::MAX_SESSION_TABS);
+    paths.truncate(settings::MAX_SESSION_TABS);
+    let ok = reachable(&paths);
+    let skipped: Vec<String> = paths.iter().zip(&ok).filter(|(_, ok)| !**ok).map(|(p, _)| p.display().to_string()).collect();
+    let good: Vec<PathBuf> = paths.into_iter().zip(ok).filter_map(|(p, ok)| ok.then_some(p)).collect();
+    let mut report = String::new();
+    if !skipped.is_empty() { report = format!("{} ({}):\n{}", t!("Пропущено (не найдено)", "Skipped (not found)"), skipped.len(), skipped.iter().take(10).cloned().collect::<Vec<_>>().join("\n")); }
+    if over > 0 { report += &format!("\n{}: {over}", t!("Сверх предела вкладок", "Over the tab limit")); }
+    if good.is_empty() { return warn(h, &format!("{}\n{report}", t!("Нет путей для открытия", "No folder to open"))); }
+    let ask = format!("{}: {}\n\n{}\n\n{report}", t!("Вкладок", "Tabs"), good.len(), t!("Да: заменить открытые вкладки\nНет: добавить к открытым", "Yes: replace the open tabs\nNo: add to the open tabs"));
+    let answer = unsafe { MessageBoxW(h, w(&ask).as_ptr(), w("WinRust Explorer").as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION) };
+    if answer == IDYES {
+        let old = ST.with_borrow(|st| st.tabs.clone());
+        CLOSED.with_borrow_mut(|c| { c.extend(old.into_iter().filter(|p| !p.as_os_str().is_empty())); if c.len() > 20 { c.drain(..c.len() - 20); } });
+        open_restored(h, good, 0, THIS_PC.into());
+        session_save();
+    } else if answer == IDNO {
+        let room = settings::MAX_SESSION_TABS.saturating_sub(ST.with_borrow(|st| st.tabs.len()));
+        for d in good.into_iter().take(room) { tab_open(d); }
+    }
+}
+
 fn tab_reopen(h: HWND) {
     if let Some(p) = CLOSED.with_borrow_mut(|c| c.pop()) { open_in_new_tab(h, &[p]); }
 }
@@ -1732,6 +1890,9 @@ fn tab_menu(h: HWND, i: usize) {
         add(8, "\u{E711}", t!("Закрыть вкладки справа", "Close tabs to the right"), i + 1 < count);
         menu::sep(m);
         add(9, "\u{E7A7}", t!("Открыть закрытую вкладку (Ctrl+Shift+T)", "Reopen closed tab (Ctrl+Shift+T)"), can_reopen);
+        menu::sep(m);
+        add(15, "\u{E8C8}", t!("Копировать путь вкладки", "Copy this tab's path"), true);
+        tab_tools(m);
         match menu::track(h, m) {
             1 => tab_new(h),
             2 => tab_duplicate(h, i),
@@ -1742,8 +1903,20 @@ fn tab_menu(h: HWND, i: usize) {
             7 => tab_close_others(h, i),
             8 => tab_close_right(h, i),
             9 => tab_reopen(h),
-            _ => {}
+            15 => { tabio::clip_write(h as _, &address_text(&path)); }
+            id => settings_action(h, id),
         }
+    }
+}
+
+/// Tab search, export and import: ids 87..=91, shared by the tab menu and the Settings menu.
+unsafe fn tab_tools(m: HMENU) {
+    unsafe {
+        menu::item(m, 91, "\u{E721}", t!("Поиск вкладок (Ctrl+P)", "Search tabs (Ctrl+P)"), false);
+        menu::item(m, 87, "\u{EDE1}", t!("Экспорт вкладок в файл…", "Export tabs to a file…"), false);
+        menu::item(m, 88, "\u{E8C8}", t!("Копировать пути всех вкладок", "Copy all tab paths"), false);
+        menu::item(m, 89, "\u{E8B5}", t!("Импорт вкладок из файла…", "Import tabs from a file…"), false);
+        menu::item(m, 90, "\u{E77F}", t!("Импорт вкладок из буфера обмена", "Import tabs from the clipboard"), false);
     }
 }
 
@@ -1816,10 +1989,14 @@ fn set_view(h: HWND, on: bool) {
     let (list, was) = ST.with_borrow_mut(|st| { let was = st.thumbs; st.thumbs = on; (st.list, was) });
     if was == on { return; }
     THUMBS.store(on, Relaxed);
-    settings::set_thumb_view(on);
+    remember_view();
     ui::row_height(list, !on);
     put(list, LVM_SETVIEW, if on { LV_VIEW_ICON } else { LV_VIEW_DETAILS } as usize, 0);
-    reload(h);
+    if !ui::searching() { reload(h); return; }
+    // search results stay: only their pictures are asked for again
+    ST.with_borrow_mut(|st| st.rows.iter_mut().filter(|r| !r.hdr).for_each(|r| r.thumb = -2));
+    reset_thumbs();
+    unsafe { InvalidateRect(list, ptr::null(), 1) };
 }
 
 fn toggle_view(h: HWND) {
@@ -1903,6 +2080,30 @@ fn settings_menu() -> HMENU {
         menu::item(open, 70, "\u{E8E5}", t!("Всегда программа Windows по умолчанию", "Always the Windows default program"), mode == settings::OpenMode::System);
         menu::item(open, 71, "\u{E8E5}", t!("Всегда встроенный просмотр (картинки, .zip как папка)", "Always the built-in viewer (pictures, .zip as a folder)"), mode == settings::OpenMode::Builtin);
         menu::submenu(s, "\u{E8E5}", t!("Открытие картинок и .zip", "Open pictures and .zip with"), open);
+        menu::item(s, 83, "\u{E7B3}", t!("Показывать скрытые файлы и папки (Ctrl+H)", "Show hidden files and folders (Ctrl+H)"), settings::show_hidden());
+        menu::sep(s);
+        let def = settings::default_view();
+        let sort = CreatePopupMenu();
+        let cols = [t!("По имени", "Name"), t!("По дате изменения", "Date modified"), t!("По типу", "Type"), t!("По размеру", "Size")];
+        for (c, name) in cols.into_iter().enumerate() { menu::item(sort, 73 + c, "\u{E8CB}", name, def.col == c); }
+        menu::sep(sort);
+        menu::item(sort, 77, "\u{E74A}", t!("По возрастанию", "Ascending"), def.asc);
+        menu::item(sort, 78, "\u{E74B}", t!("По убыванию", "Descending"), !def.asc);
+        menu::submenu(s, "\u{E8CB}", t!("Сортировка по умолчанию", "Default sort"), sort);
+        let view = CreatePopupMenu();
+        menu::item(view, 79, "\u{E8FD}", t!("Таблица", "Details"), !def.thumbs);
+        menu::item(view, 80, "\u{E80A}", t!("Эскизы", "Thumbnails"), def.thumbs);
+        menu::submenu(s, "\u{E80A}", t!("Вид по умолчанию", "Default view"), view);
+        menu::item(s, 72, "\u{E81C}", t!("Запоминать вид каждой папки", "Remember sort and view of each folder"), settings::remember_views());
+        menu::item(s, 81, "\u{E74E}", t!("Сделать текущий вид видом по умолчанию", "Use this folder's sort and view as default"), false);
+        menu::item(s, 82, "\u{E777}", t!("Применить вид по умолчанию ко всем папкам", "Apply the default to all folders"), false);
+        menu::sep(s);
+        let scope = CreatePopupMenu();
+        scope_items(scope);
+        menu::submenu(s, "\u{E721}", t!("Область поиска", "Search scope"), scope);
+        let tabs = CreatePopupMenu();
+        tab_tools(tabs);
+        menu::submenu(s, "\u{E8A7}", t!("Вкладки", "Tabs"), tabs);
         menu::sep(s);
         view_options(s);
         menu::sep(s);
@@ -1916,7 +2117,7 @@ fn settings_popup(h: HWND) {
     if id != 0 { settings_action(h, id); }
 }
 
-/// What the View and Settings menus do (ids 50..=71).
+/// What the View and Settings menus do (ids 50..=91).
 fn settings_action(h: HWND, id: i32) {
     let list = ST.with_borrow(|st| st.list);
     let redraw = |list: HWND| unsafe { InvalidateRect(list, ptr::null(), 1) };
@@ -1937,25 +2138,48 @@ fn settings_action(h: HWND, id: i32) {
             thumb_images_new();
             apply_thumb_layout(list);
             ui::row_height(list, !ST.with_borrow(|st| st.thumbs));
-            redraw(list);
+            default_changed(h);
         }
         65 => set_view(h, false),
         66 => set_view(h, true),
         67 => { thumb_images_new(); redraw(list); }
         68 => { settings::set_natural_sort(!settings::natural_sort()); reload(h); } // the rows sort again
         69..=71 => settings::set_open_mode([settings::OpenMode::Auto, settings::OpenMode::System, settings::OpenMode::Builtin][id as usize - 69]),
+        72 => { settings::set_remember_views(!settings::remember_views()); default_changed(h); }
+        73..=80 => {
+            let mut v = settings::default_view();
+            match id { 73..=76 => v.col = id as usize - 73, 77 | 78 => v.asc = id == 77, _ => v.thumbs = id == 80 }
+            settings::set_default_view(v);
+            default_changed(h);
+        }
+        81 => if !this_pc(&cur_dir()) { settings::set_default_view(current_view()) },
+        82 => { folder_view::forget_all(); default_changed(h); }
+        83 => { settings::set_show_hidden(!settings::show_hidden()); if !ui::searching() { reload(h); } }
+        84..=86 => set_scope(h, finder::Scope::from_u8((id - 84) as u8)),
+        87 => tabs_export(h),
+        88 => { tabio::clip_write(h as _, &tabs_text()); }
+        89 => tabs_import_file(h),
+        90 => match tabio::clip_read(h as _) { Some(t) => tabs_import(h, &t), None => warn(h, t!("В буфере обмена нет текста", "No text on the clipboard")) },
+        91 => unsafe { tabsearch::open(h) },
         _ => {}
     }
+}
+
+/// The default sort or view changed: a folder without its own takes it at once.
+fn default_changed(h: HWND) {
+    let dir = cur_dir();
+    if this_pc(&dir) || ui::searching() { return; }
+    use_view(view_of(&dir));
+    reload(h);
 }
 
 /// Address box in search mode: empty, a grey hint says what typing does (a "?" in front still works, for those used to it).
 fn search_focus() {
     let edit = ST.with_borrow(|st| st.edit);
     ui::set_asking(true);
-    let hint = w(t!("Поиск файлов на всех дисках", "Search files on every drive", ja: "すべてのドライブのファイルを検索", pt: "Pesquisar arquivos em todas as unidades", zh: "在所有驱动器中搜索文件", es: "Buscar archivos en todas las unidades", fr: "Rechercher des fichiers sur tous les lecteurs"));
     unsafe {
         SetWindowTextW(edit, w("").as_ptr());
-        SendMessageW(edit, 0x1501, 1, hint.as_ptr() as isize); // EM_SETCUEBANNER, shown while focused too
+        scope_hint();
         SetFocus(edit);
     }
     ui::set_asking(true); // SetFocus ran the focus handlers; the box is still taking a search
@@ -3305,7 +3529,7 @@ unsafe extern "system" fn label_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) ->
 /// Address bar subclass: Enter / Esc go to the main window, everything else is the normal edit control.
 unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        if matches!(wp, 13 | 27) && matches!(m, WM_KEYDOWN | WM_CHAR) {
+        if (matches!(wp, 13 | 27) || (wp == 9 && ui::asking())) && matches!(m, WM_KEYDOWN | WM_CHAR) {
             if m == WM_KEYDOWN { PostMessageW(GetAncestor(h, GA_ROOT), WM_GO, wp, 0); }
             return 0; // WM_CHAR swallowed so there is no beep
         }
@@ -3518,6 +3742,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     7 => { ui::nav_refresh(); reload(h) }
                     8 => view_menu(h),
                     40 => tab_menu(h, lp as usize), // right click on a tab
+                    24 => scope_menu(h), // right click on the magnifier
+                    41 => tab_move((lp >> 16) as usize, (lp & 0xFFFF) as usize), // a tab dragged along the bar
+                    42 => tabsearch::open(h),
                     45 => thumb_zoom(lp as i32), // Ctrl + wheel over the thumbnails
                     9 => search_focus(),
                     10..=14 => {
@@ -3672,6 +3899,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         let asc = if SORT_COL.load(Relaxed) == c { !SORT_ASC.load(Relaxed) } else { true };
                         SORT_COL.store(c, Relaxed);
                         SORT_ASC.store(asc, Relaxed);
+                        remember_view();
                         let n = ST.with_borrow_mut(|st| {
                             st.rows.retain(|r| !r.hdr);
                             sort_rows(&mut st.rows, c, asc);
@@ -3721,6 +3949,13 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         match vk {
                             0x08 => if let Some(p) = up_target(&dir) { load(h, p) },
                             0x1B if jobs::busy() => { jobs::cancel(); return 0; } // Esc stops packing / unpacking
+                            0x1B if finder::running() => { // Esc stops the search; what was found stays
+                                finder::cancel();
+                                let n = ST.with_borrow(|st| st.rows.len());
+                                found(h, finder::Batch { run: finder::current(), hits: vec![], done: Some((n > 0, false)) });
+                                return 0;
+                            }
+                            0x1B if ui::searching() => {} // Esc again: back to the folder (the reload below)
                             0x2E if !paths.is_empty() && !in_zip() => { let _ = sh::fileop(h, if shift { sh::Op::Erase } else { sh::Op::Delete }, &paths, &dir); }
                             // Space: a quick look. Pictures open in photoview, videos / text / anything else in its default app
                             0x20 if !desk() => if let Some(p) = paths.first().filter(|p| p.is_file()) { activate(h, p.clone(), false); },
@@ -3759,17 +3994,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 rename_new(made);
                                 return 0;
                             }
-                            0x48 if ctrl => { SHOW_HIDDEN.fetch_xor(true, Relaxed); } // Ctrl+H: hidden files
+                            0x48 if ctrl => settings::set_show_hidden(!settings::show_hidden()), // Ctrl+H: hidden files
                             0x74 => if showing_drives() { ui::nav_refresh(); }, // F5: reload below
                             0x4D if ctrl => { toggle_view(h); return 0; } // Ctrl+M: details <-> thumbnails
                             0x54 if ctrl && shift && !desk() => { tab_reopen(h); return 0; } // Ctrl+Shift+T: the tab closed last
                             0xBC if ctrl && !desk() => { settings_popup(h); return 0; } // Ctrl+,: Settings
                             0x54 if ctrl => { tab_new(h); return 0; }
-                            0x09 if ctrl => {
-                                let next = ST.with_borrow(|st| (st.active + 1) % st.tabs.len());
-                                tab_select(h, next);
-                                return 0;
-                            }
                             _ => return 0,
                         }
                         reload(h);
@@ -3803,6 +4033,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_APP => { reload(h); 0 }
             WM_SELECT => { select_row(&Box::from_raw(wp as *mut String)); 0 }
             shellwin::WM_SHELL_SELECT => { shell_select(h as isize, *Box::from_raw(lp as *mut PathBuf)); 0 }
+            WM_FOUND => { found(h, *Box::from_raw(wp as *mut finder::Batch)); 0 }
             WM_JOB => {
                 let err = *Box::from_raw(wp as *mut Option<String>);
                 reload(h);
@@ -3839,6 +4070,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_GO => {
                 let (edit, list) = ST.with_borrow(|st| (st.edit, st.list));
+                if wp == 9 { set_scope(h, settings::search_scope().next()); return 0; } // Tab in the search box
                 if wp == 13 {
                     let mut buf = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
                     let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32) as usize;
@@ -3898,6 +4130,51 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_DESTROY => { if !desk() { save_place(h); session_save(); } shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
+    }
+}
+
+/// Tab keys and the wheel over the tab bar, whichever child has the focus. True: the message is used up.
+/// Ctrl+PageDown / Ctrl+Tab: next tab. Ctrl+PageUp / Ctrl+Shift+Tab: previous. Alt+PageUp / PageDown: move the tab.
+/// Ctrl+P: tab search. Wheel over the tabs: switch; with Shift: slide the bar without switching.
+unsafe fn tab_input(h: HWND, msg: &MSG) -> bool {
+    let down = |vk: u16| unsafe { GetKeyState(vk as i32) < 0 };
+    match msg.message {
+        WM_KEYDOWN if down(VK_CONTROL) && !down(VK_MENU) => {
+            match msg.wParam {
+                0x22 => tab_step(h, 1),
+                0x21 => tab_step(h, -1),
+                0x09 => tab_step(h, if down(VK_SHIFT) { -1 } else { 1 }),
+                0x50 if !down(VK_SHIFT) => unsafe { tabsearch::open(h) },
+                _ => return false,
+            }
+            true
+        }
+        WM_SYSKEYDOWN if matches!(msg.wParam, 0x21 | 0x22) && down(VK_MENU) => {
+            tab_shift(if msg.wParam == 0x21 { -1 } else { 1 });
+            true
+        }
+        WM_MOUSEWHEEL => unsafe {
+            let chrome = ST.with_borrow(|st| st.tab);
+            let at = POINT { x: (msg.lParam & 0xFFFF) as i16 as i32, y: ((msg.lParam >> 16) & 0xFFFF) as i16 as i32 };
+            let mut r: RECT = std::mem::zeroed();
+            if chrome.is_null() || GetWindowRect(chrome, &mut r) == 0 { return false; }
+            if at.x < r.left || at.x >= r.right || at.y < r.top || at.y >= r.top + ui::sc(40) || WindowFromPoint(at) != chrome { return false; }
+            let delta = |wp: usize| i32::from((wp >> 16) as u16 as i16);
+            let mut turned = delta(msg.wParam);
+            // a fast spin goes straight to the last tab instead of reading every folder on the way
+            let mut more: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut more, msg.hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE) != 0 { turned += delta(more.wParam); }
+            if msg.wParam & 0x0004 != 0 { // MK_SHIFT
+                ui::scroll_tabs(chrome, -turned * ui::sc(120) / 120);
+                return true;
+            }
+            thread_local!(static REST: std::cell::Cell<i32> = const { std::cell::Cell::new(0) }); // touchpads send small steps
+            let sum = REST.get() + turned;
+            REST.set(sum % 120);
+            if sum / 120 != 0 { tab_step(h, -(sum / 120) as isize); }
+            true
+        }
+        _ => false,
     }
 }
 
@@ -3977,9 +4254,9 @@ fn main() {
             SetWindowPos(d, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             ptr::null_mut()
         } else {
-            if let Some((c, a)) = fs::read_to_string(sort_file()).ok().as_deref().and_then(parse_sort) {
-                SORT_COL.store(c, Relaxed); // the order the last window had (#218)
-                SORT_ASC.store(a, Relaxed);
+            // the order the last window of an older version had (#218) becomes the default, once
+            if !settings::has_default_sort() && let Some((col, asc)) = fs::read_to_string(sort_file()).ok().as_deref().and_then(parse_sort) {
+                settings::set_default_view(folder_view::View { col, asc, thumbs: settings::thumb_view() });
             }
             // where it was last closed, maximized again if it was (#71); a first start gets the default size
             let win = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1000), ui::sc(660), 0 as _, 0 as _, inst, ptr::null());
@@ -4009,6 +4286,8 @@ fn main() {
                 continue;
             }
             if desk() && desk::context_key(&msg) { continue; }
+            if !desk() && !browser.is_null() && GetAncestor(msg.hwnd, GA_ROOT) == browser && IsWindowEnabled(browser) != 0
+                && tab_input(browser, &msg) { continue; }
             // Alt+Left / Right / Up / Enter arrive as WM_SYSKEYDOWN at the list, which never reports them: handle them here
             if msg.message == WM_SYSKEYDOWN && !desk() {
                 let act = match msg.wParam { 0x25 => 1, 0x27 => 2, 0x0D => 3, 0x26 => 4, _ => 0 };
@@ -4304,21 +4583,6 @@ mod tests {
 
 #[cfg(test)]
 mod search_tests {
-    #[test]
-    fn local_search_finds_names_below_the_folder() {
-        let d = std::env::temp_dir().join(format!("rx-search-test-{}", std::process::id()));
-        std::fs::create_dir_all(d.join(r"sub\deep")).unwrap();
-        for f in [r"Report.txt", r"sub\notes.md", r"sub\deep\REPORT-2.pdf"] { std::fs::write(d.join(f), "x").unwrap(); }
-        let (rows, cut, flipped) = super::local_search(&d, "report");
-        let (wrong, _, was_flipped) = super::local_search(&d, "кузщке"); // "report" typed in the Russian layout
-        let mut names: Vec<String> = rows.iter().map(|r| std::path::Path::new(&r.name).file_name().unwrap().to_string_lossy().into_owned()).collect();
-        names.sort();
-        let _ = std::fs::remove_dir_all(&d);
-        assert_eq!(names, ["REPORT-2.pdf", "Report.txt"]); // any case, any depth, absolute paths
-        assert!(!cut && !flipped);
-        assert!(was_flipped && wrong.len() == 2);
-    }
-
     #[test]
     fn layout_flip_both_ways() {
         assert_eq!(super::flip_layout("сфкпщ"), "cargo");
