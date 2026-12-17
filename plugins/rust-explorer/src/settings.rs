@@ -32,6 +32,25 @@ static DEF_ASC: AtomicBool = AtomicBool::new(true);
 /// finder::Scope as a number: 0 the folder and below (default), 1 this folder only, 2 every drive.
 static SCOPE: AtomicU8 = AtomicU8::new(0);
 
+/// Tab width: the limits (px at 100 %) and the two ways to choose it. Adaptive: a tab is as wide as its folder name, between
+/// the minimum and the maximum. Fixed: every tab is `TAB_FIXED` wide. Either way the tabs never shrink to fit the window: when
+/// they do not fit, the bar runs past the window edge and slides (wheel + Shift, the arrows at its ends, a drag).
+pub const TAB_MIN_LIMIT: i32 = 60;
+pub const TAB_MAX_LIMIT: i32 = 480;
+pub const TAB_MIN_DEFAULT: i32 = 110;
+pub const TAB_MAX_DEFAULT: i32 = 260;
+pub const TAB_FIXED_DEFAULT: i32 = 180;
+/// Presets of the Settings menu (px at 100 %).
+pub const TAB_MIN_PRESETS: [i32; 4] = [80, 110, 140, 180];
+pub const TAB_MAX_PRESETS: [i32; 4] = [200, 260, 340, 440];
+pub const TAB_FIXED_PRESETS: [i32; 4] = [140, 180, 220, 280];
+static TAB_ADAPTIVE: AtomicBool = AtomicBool::new(true);
+static TAB_MIN: AtomicI32 = AtomicI32::new(TAB_MIN_DEFAULT);
+static TAB_MAX: AtomicI32 = AtomicI32::new(TAB_MAX_DEFAULT);
+static TAB_FIXED: AtomicI32 = AtomicI32::new(TAB_FIXED_DEFAULT);
+/// A folder shows up to four pictures from inside it in the thumbnail view: on unless it is switched off.
+static FOLDER_PREVIEW: AtomicBool = AtomicBool::new(true);
+
 /// What a double click / Enter does with the kinds of files rust-explorer can show itself (pictures in the photo viewer,
 /// .zip as a folder).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -88,6 +107,37 @@ pub fn has_default_sort() -> bool { fs::read_to_string(settings_file()).is_ok_an
 pub fn set_natural_sort(on: bool) { NATURAL.store(on, Relaxed); save(); }
 pub fn set_open_mode(m: OpenMode) { OPEN.store(m as u8, Relaxed); save(); }
 
+pub fn tab_adaptive() -> bool { TAB_ADAPTIVE.load(Relaxed) }
+pub fn tab_min() -> i32 { TAB_MIN.load(Relaxed) }
+pub fn tab_max() -> i32 { TAB_MAX.load(Relaxed) }
+pub fn tab_fixed() -> i32 { TAB_FIXED.load(Relaxed) }
+pub fn folder_preview() -> bool { FOLDER_PREVIEW.load(Relaxed) }
+pub fn set_folder_preview(on: bool) { FOLDER_PREVIEW.store(on, Relaxed); save(); }
+pub fn set_tab_adaptive(on: bool) { TAB_ADAPTIVE.store(on, Relaxed); save(); }
+/// The minimum never passes the maximum (and the other way round): the one that was not changed gives way.
+pub fn set_tab_min(v: i32) {
+    let v = v.clamp(TAB_MIN_LIMIT, TAB_MAX_LIMIT);
+    TAB_MIN.store(v, Relaxed);
+    if TAB_MAX.load(Relaxed) < v { TAB_MAX.store(v, Relaxed); }
+    save();
+}
+pub fn set_tab_max(v: i32) {
+    let v = v.clamp(TAB_MIN_LIMIT, TAB_MAX_LIMIT);
+    TAB_MAX.store(v, Relaxed);
+    if TAB_MIN.load(Relaxed) > v { TAB_MIN.store(v, Relaxed); }
+    save();
+}
+pub fn set_tab_fixed(v: i32) { TAB_FIXED.store(v.clamp(TAB_MIN_LIMIT, TAB_MAX_LIMIT), Relaxed); save(); }
+
+/// The width of a tab whose label needs `text_w` px: the fixed width, or the text plus `pad` (the room for the padding and the
+/// close button), kept between the minimum and the maximum. Every argument is in the same unit (the caller's device px).
+pub fn tab_width_with(adaptive: bool, min: i32, max: i32, fixed: i32, text_w: i32, pad: i32) -> i32 {
+    let (lo, hi) = (min.min(max), min.max(max));
+    if adaptive { (text_w + pad).clamp(lo, hi) } else { fixed }
+}
+/// Left padding (14) + close button side (30) of a tab, px at 100 %.
+pub const TAB_PAD: i32 = 44;
+
 /// Everything back to the defaults (the saved session stays).
 pub fn reset() {
     THUMB.store(THUMB_DEFAULT, Relaxed);
@@ -102,15 +152,21 @@ pub fn reset() {
     DEF_ASC.store(true, Relaxed);
     THUMB_VIEW.store(false, Relaxed);
     SCOPE.store(0, Relaxed);
+    TAB_ADAPTIVE.store(true, Relaxed);
+    TAB_MIN.store(TAB_MIN_DEFAULT, Relaxed);
+    TAB_MAX.store(TAB_MAX_DEFAULT, Relaxed);
+    TAB_FIXED.store(TAB_FIXED_DEFAULT, Relaxed);
+    FOLDER_PREVIEW.store(true, Relaxed);
     save();
 }
 
 fn render() -> String {
     format!(
-        "thumb={}\nlines={}\nrows={}\nrestore={}\nview={}\nnatural={}\nopen={}\nhidden={}\nremember={}\ndefcol={}\ndefasc={}\nscope={}\n",
+        "thumb={}\nlines={}\nrows={}\nrestore={}\nview={}\nnatural={}\nopen={}\nhidden={}\nremember={}\ndefcol={}\ndefasc={}\nscope={}\ntabfit={}\ntabmin={}\ntabmax={}\ntabfixed={}\nfolderpreview={}\n",
         thumb_size(), label_lines(), row_height(), u8::from(restore_session()), if thumb_view() { "thumbs" } else { "details" },
         u8::from(natural_sort()), open_mode().word(),
-        u8::from(show_hidden()), u8::from(remember_views()), DEF_COL.load(Relaxed), u8::from(DEF_ASC.load(Relaxed)), SCOPE.load(Relaxed)
+        u8::from(show_hidden()), u8::from(remember_views()), DEF_COL.load(Relaxed), u8::from(DEF_ASC.load(Relaxed)), SCOPE.load(Relaxed),
+        if tab_adaptive() { "adaptive" } else { "fixed" }, tab_min(), tab_max(), tab_fixed(), u8::from(folder_preview())
     )
 }
 
@@ -132,6 +188,11 @@ fn apply(text: &str) {
             "defcol" => if let Ok(n) = v.parse::<u8>() { DEF_COL.store(n.min(3), Relaxed) },
             "defasc" => DEF_ASC.store(v != "0", Relaxed),
             "scope" => if let Ok(n) = v.parse::<u8>() { SCOPE.store(n.min(2), Relaxed) },
+            "tabfit" => TAB_ADAPTIVE.store(v != "fixed", Relaxed),
+            "tabmin" => if let Ok(n) = v.parse::<i32>() { TAB_MIN.store(n.clamp(TAB_MIN_LIMIT, TAB_MAX_LIMIT), Relaxed) },
+            "tabmax" => if let Ok(n) = v.parse::<i32>() { TAB_MAX.store(n.clamp(TAB_MIN_LIMIT, TAB_MAX_LIMIT), Relaxed) },
+            "tabfixed" => if let Ok(n) = v.parse::<i32>() { TAB_FIXED.store(n.clamp(TAB_MIN_LIMIT, TAB_MAX_LIMIT), Relaxed) },
+            "folderpreview" => FOLDER_PREVIEW.store(v != "0", Relaxed),
             _ => {}
         }
     }
@@ -253,6 +314,31 @@ mod tests {
         for m in [OpenMode::Auto, OpenMode::System, OpenMode::Builtin] { assert_eq!(OpenMode::parse(m.word()), m); }
         assert_eq!(OpenMode::parse("junk"), OpenMode::Auto);
         assert_eq!(OpenMode::parse(""), OpenMode::Auto);
+    }
+
+    #[test]
+    fn tab_width_follows_the_text_between_the_limits_or_is_fixed() {
+        // adaptive: text + padding, never under the minimum, never over the maximum
+        assert_eq!(tab_width_with(true, 110, 260, 180, 20, TAB_PAD), 110);
+        assert_eq!(tab_width_with(true, 110, 260, 180, 100, TAB_PAD), 100 + TAB_PAD);
+        assert_eq!(tab_width_with(true, 110, 260, 180, 900, TAB_PAD), 260);
+        // fixed: the text does not matter
+        assert_eq!(tab_width_with(false, 110, 260, 180, 20, TAB_PAD), 180);
+        assert_eq!(tab_width_with(false, 110, 260, 180, 900, TAB_PAD), 180);
+        // limits given the wrong way round still give a sane width
+        assert_eq!(tab_width_with(true, 300, 200, 180, 50, TAB_PAD), 200);
+    }
+
+    #[test]
+    fn tab_settings_are_clamped_and_round_trip() {
+        apply("tabfit=fixed\ntabmin=5\ntabmax=99999\ntabfixed=200\nfolderpreview=0\n");
+        assert!(!tab_adaptive());
+        assert_eq!((tab_min(), tab_max(), tab_fixed()), (TAB_MIN_LIMIT, TAB_MAX_LIMIT, 200));
+        assert!(!folder_preview());
+        let text = render();
+        assert!(text.contains("tabfit=fixed") && text.contains("folderpreview=0"));
+        apply("tabfit=adaptive\ntabmin=110\ntabmax=260\ntabfixed=180\nfolderpreview=1\n");
+        assert!(tab_adaptive() && folder_preview());
     }
 
     #[test]

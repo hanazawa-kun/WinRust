@@ -32,6 +32,9 @@ const VIEW: i32 = 6;
 const PLUS: i32 = 7;
 const MORE: i32 = 8; // the folder menu
 const TABLIST: i32 = 9; // tab search, right of the "+"
+const TABS_L: i32 = 20; // the arrow at the left end of a tab bar that runs past the window: slides it right
+const TABS_R: i32 = 21; // ... and at the right end
+const ARROW_W: i32 = 22; // px at 100 %
 const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 command buttons)
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
 const TAB: i32 = 100; // + index
@@ -43,6 +46,7 @@ thread_local! {
     static SCROLL: Cell<i32> = const { Cell::new(0) }; // px the tab bar is slid to the left
     static SHOWN: Cell<(usize, usize, i32)> = const { Cell::new((usize::MAX, 0, 0)) }; // (active, tabs, width) last brought into view
     static DRAG: Cell<Option<(usize, i32, bool)>> = const { Cell::new(None) }; // pressed tab: (index, press x, moved)
+    static TEXTW: RefCell<(i32, HashMap<String, i32>)> = RefCell::new((0, HashMap::new())); // tab label -> px wide in the tab font, for the scale in the key
     static SEARCHING: RefCell<Option<String>> = const { RefCell::new(None) }; // the list shows hits for this query
 }
 
@@ -466,22 +470,62 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 
 // ---------- layout and hit testing ----------
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, strip: RECT, list: RECT, scroll: i32, max_scroll: i32, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
+struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, strip: RECT, list: RECT, lscroll: RECT, rscroll: RECT, scroll: i32, max_scroll: i32, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
+/// How wide `s` is in the tab font, in px. Measured once per text and scale.
+fn label_px(s: &str) -> i32 {
+    let scale = sc(100);
+    let known = TEXTW.with_borrow_mut(|c| {
+        if c.0 != scale || c.1.len() > 500 { c.0 = scale; c.1.clear(); }
+        c.1.get(s).copied()
+    });
+    if let Some(px) = known { return px; }
+    let px = unsafe {
+        let dc = GetDC(ptr::null_mut());
+        let f = font(13, 400, ui_face()) as HFONT;
+        let old = SelectObject(dc, f);
+        let u: Vec<u16> = s.encode_utf16().collect();
+        let mut size: SIZE = std::mem::zeroed();
+        GetTextExtentPoint32W(dc, u.as_ptr(), u.len() as i32, &mut size);
+        SelectObject(dc, old);
+        DeleteObject(f);
+        ReleaseDC(ptr::null_mut(), dc);
+        size.cx
+    };
+    TEXTW.with_borrow_mut(|c| { c.1.insert(s.to_string(), px); });
+    px
+}
+
+/// The width of each of the `n` tabs: as the Settings say (the folder's name, or one width for all), between a minimum that is
+/// easy to hit and a maximum that a long folder name cannot pass. A tab never shrinks to make room for the others.
+fn tab_widths(n: usize) -> Vec<i32> {
+    use crate::settings::{TAB_PAD, tab_adaptive, tab_fixed, tab_max, tab_min, tab_width_with};
+    let labels: Vec<String> = ST.with(|c| c.try_borrow().map_or_else(|_| Vec::new(), |s| s.tabs.iter().map(label).collect()));
+    let (adaptive, min, max, fixed) = (tab_adaptive(), sc(tab_min()), sc(tab_max()), sc(tab_fixed()));
+    (0..n).map(|i| tab_width_with(adaptive, min, max, fixed, if adaptive { labels.get(i).map_or(0, |s| label_px(s)) } else { 0 }, sc(TAB_PAD))).collect()
+}
+
 fn layout(cw: i32, n: usize) -> Layout {
     let (ty0, ty1) = (sc(8), sc(36));
-    let room = (cw - sc(12) * 2 - sc(30) * 2).max(sc(90)); // left of "+" and the tab search button
-    let tw = (room / n.max(1) as i32 - sc(4)).clamp(sc(90), sc(220));
-    let max_scroll = (n as i32 * (tw + sc(4)) - room).max(0);
+    // tab search sits at the right end of the tab row and stays there whatever the tabs do
+    let list = rc(cw - sc(12) - sc(62), ty0 + sc(2), cw - sc(12), ty1 - sc(2));
+    let room = (list.left - sc(8) - sc(30) - sc(12)).max(sc(90)); // left of "+" and the tab search button
+    let gap = sc(4);
+    let widths = tab_widths(n);
+    let max_scroll = (widths.iter().map(|w| w + gap).sum::<i32>() - room).max(0);
     let scroll = SCROLL.get().clamp(0, max_scroll);
     let strip = rc(sc(12), ty0, sc(12) + room, ty1);
-    let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = sc(12) + i * (tw + sc(4)) - scroll; rc(l, ty0, l + tw, ty1) }).collect();
+    let mut left = sc(12) - scroll;
+    let tabs: Vec<RECT> = widths.iter().map(|&wd| { let r = rc(left, ty0, left + wd, ty1); left += wd + gap; r }).collect();
     let close = tabs.iter().map(|t| rc(t.right - sc(26), (t.top + t.bottom) / 2 - sc(10), t.right - sc(6), (t.top + t.bottom) / 2 + sc(10))).collect();
     let px = tabs.last().map_or(sc(12), |t| (t.right + sc(4)).min(strip.right + sc(2)));
     let plus = rc(px, ty0 + sc(2), px + sc(26), ty1 - sc(2));
-    let list = rc(plus.right + sc(2), plus.top, plus.right + sc(28), plus.bottom);
+    // the bar runs past the window: an arrow on each side that has more tabs to show
+    let (none, aw) = (rc(0, 0, 0, 0), sc(ARROW_W));
+    let lscroll = if scroll > 0 { rc(strip.left, ty0, strip.left + aw, ty1) } else { none };
+    let rscroll = if scroll < max_scroll { rc(strip.right - aw, ty0, strip.right, ty1) } else { none };
     let (by0, by1, bs) = (sc(44), sc(80), sc(36));
     let btn = |i: i32| rc(sc(12) + i * (bs + sc(4)), by0, sc(12) + i * (bs + sc(4)) + bs, by1);
     let more = rc(cw - sc(12) - bs, by0, cw - sc(12), by1);
@@ -492,7 +536,7 @@ fn layout(cw: i32, n: usize) -> Layout {
     let drives = ST.with(|s| s.try_borrow().is_ok_and(|s| this_pc(&s.dir)));
     let cmds: Vec<RECT> = if cw >= sc(900) && !drives { (4..9).map(btn).collect() } else { vec![] };
     let pill = rc(cmds.last().unwrap_or(&reload).right + sc(8), by0, search.left - sc(8), by1);
-    Layout { tabs, close, strip, list, scroll, max_scroll, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, more, cmds }
+    Layout { tabs, close, strip, list, lscroll, rscroll, scroll, max_scroll, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, more, cmds }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
@@ -521,7 +565,10 @@ pub unsafe fn scroll_tabs(chrome: HWND, by: i32) {
 fn reveal(cw: i32, n: usize, i: usize) {
     let l = layout(cw, n);
     let Some(t) = l.tabs.get(i) else { return };
-    let by = if t.left < l.strip.left { t.left - l.strip.left } else if t.right > l.strip.right { t.right - l.strip.right } else { 0 };
+    // the arrows cover the ends of a bar that runs past the window: the tab is brought clear of them
+    let aw = if l.max_scroll > 0 { sc(ARROW_W) } else { 0 };
+    let (lo, hi) = (l.strip.left + aw, l.strip.right - aw);
+    let by = if t.left < lo { t.left - lo } else if t.right > hi { t.right - hi } else { 0 };
     SCROLL.set((l.scroll + by).clamp(0, l.max_scroll));
 }
 
@@ -541,6 +588,8 @@ pub fn repaint_tabs_at(i: usize) {
 pub fn status_dirty_safe(h: HWND) { unsafe { status_dirty(h) } }
 
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
+    if inside(&l.lscroll, x, y) { return TABS_L; }
+    if inside(&l.rscroll, x, y) { return TABS_R; }
     if inside(&l.strip, x, y) {
         for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
         for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
@@ -644,7 +693,8 @@ unsafe fn paint_chrome(hwnd: HWND) {
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
     SetBkMode(dc, TRANSPARENT as i32);
     // another tab came to the front (or tabs / width changed): bring it into view, else leave the bar where it was slid
-    let now_shown = (active, labels.len(), cr.right);
+    // (a tab that was navigated has another name, so another width: that counts as "changed" too)
+    let now_shown = (active, labels.len(), cr.right.wrapping_mul(8191).wrapping_add(tab_widths(labels.len()).iter().sum::<i32>()));
     if SHOWN.replace(now_shown) != now_shown && DRAG.get().is_none() { reveal(cr.right, labels.len(), active); }
     let l = layout(cr.right, labels.len());
     let hot = HOT.get();
@@ -670,12 +720,23 @@ unsafe fn paint_chrome(hwnd: HWND) {
         }
     }
     RestoreDC(dc, saved);
+    // arrows at the ends of a bar that runs past the window: they slide the bar, the shown tab stays
+    SelectObject(dc, f_small);
+    for (k, r, g) in [(TABS_L, l.lscroll, "\u{E76B}"), (TABS_R, l.rscroll, "\u{E76C}")] {
+        if r.right <= r.left { continue; }
+        fill(dc, r, pal().bg, sc(8));
+        glow(dc, k, r, pal().bg, pal().hover, sc(8), hot == k);
+        text(dc, g, r, if hot == k { pal().text } else { pal().dim }, DT_CENTER);
+    }
     glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS);
-    glow(dc, TABLIST, l.list, pal().bg, pal().hover, sc(6), hot == TABLIST);
+    fill(dc, l.list, mix(pal().bg, pal().hover, 0.5), sc(8)); // tab search: a button of its own, always in sight
+    glow(dc, TABLIST, l.list, pal().bg, pal().hover, sc(8), hot == TABLIST);
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
-    // accent when some tabs are out of sight
-    text(dc, "\u{E70D}", l.list, if l.max_scroll > 0 { pal().accent } else { pal().dim }, DT_CENTER);
+    // accent when some tabs are out of sight; the number is how many tabs there are
+    text(dc, "\u{E721}", rc(l.list.left, l.list.top, l.list.left + sc(28), l.list.bottom), if l.max_scroll > 0 { pal().accent } else { pal().text }, DT_CENTER);
+    SelectObject(dc, f_txt);
+    text(dc, &labels.len().to_string(), rc(l.list.left + sc(26), l.list.top, l.list.right - sc(8), l.list.bottom), pal().dim, DT_LEFT);
 
     // toolbar buttons
     SelectObject(dc, f_glyph);
@@ -875,6 +936,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
+            if k == TABS_L || k == TABS_R { scroll_tabs(h, if k == TABS_L { -sc(200) } else { sc(200) }); return 0; }
             let (act, idx) = match k {
                 k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), PLUS => (3, 0), TABLIST => (42, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
