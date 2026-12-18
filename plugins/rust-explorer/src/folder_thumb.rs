@@ -1,6 +1,7 @@
 //! The picture of a folder in the thumbnail view: up to four pictures picked at random from inside it, as a 2 x 2 mosaic, so a
 //! folder tells what it holds without being opened. The mosaic sits in a solid yellow folder (back, tab and front flap, the
-//! colours of the Windows 11 folder), so a folder can never be taken for a picture. The picking, the mosaic and the pixel conversion live here; the shell
+//! colours of the Windows 11 folder), so a folder can never be taken for a picture. The yellow frame is kept hair-thin: the
+//! pictures take almost the whole tile, and the tab, the thin rim and the front flap are what still say "folder". The picking, the mosaic and the pixel conversion live here; the shell
 //! thumbnails of the pictures are asked for by `sh::folder_mosaic` (main.rs), which hands them over as `Cell`s.
 //!
 //! Pixels are 0xAARRGGBB with premultiplied alpha (what the shell's thumbnails and the image list use).
@@ -80,19 +81,23 @@ pub fn pick_with(dir: &Path, n: usize, seed: u64) -> Vec<PathBuf> {
 }
 
 /// Where the parts of the folder lie in a tile `edge` px square: (margin, top of the back panel, top of the front flap, corner radius).
+/// The margin and the tab are as small as still reads as a folder, and the flap only covers the foot of the lower pictures.
 fn frame(edge: i32) -> (i32, i32, i32, i32) {
-    let m = (edge / 16).max(2);
-    let tab = (edge / 11).max(3);
-    let flap = (edge * 15 / 100).max(4);
-    (m, m + tab, edge - m - flap, (edge / 14).max(2))
+    let m = (edge / 48).max(1);
+    let tab = (edge / 16).max(3);
+    let flap = (edge * 8 / 100).max(3);
+    (m, m + tab, edge - m - flap, (edge / 18).max(2))
 }
+
+/// The yellow rim between the back panel and the pictures, and the gap between two pictures: one hair line (1 px at small sizes).
+fn rim(edge: i32) -> i32 { (edge / 64).max(1) }
 
 /// (edge of a cell, left of the grid, gap between the cells) for a tile `edge` px square: the grid lies in the back panel, the
 /// front flap covers a little of the lower cells. The top of the grid is `grid_top`.
 pub fn geometry(edge: i32) -> (i32, i32, i32) {
     let e = edge.max(8);
     let (m, back_top, _, _) = frame(e);
-    let (gap, pad) = ((e / 32).max(2), (e / 20).max(2));
+    let (gap, pad) = (rim(e), rim(e));
     let room = (e - 2 * (m + pad)).min((e - m) - (back_top + pad));
     let cell = ((room - gap) / 2).max(1);
     (cell, (e - (2 * cell + gap)) / 2, gap)
@@ -101,7 +106,7 @@ pub fn geometry(edge: i32) -> (i32, i32, i32) {
 /// The top of the grid of `geometry`.
 pub fn grid_top(edge: i32) -> i32 {
     let e = edge.max(8);
-    frame(e).1 + (e / 20).max(2)
+    frame(e).1 + rim(e)
 }
 
 fn argb(a: u32, r: u32, g: u32, b: u32) -> u32 { a << 24 | r << 16 | g << 8 | b }
@@ -232,7 +237,7 @@ mod tests {
         for edge in [48, 64, 96, 128, 192, 256] {
             let (cell, x0, gap) = geometry(edge);
             let y0 = grid_top(edge);
-            assert!(cell >= 1 && gap >= 2 && x0 >= 0, "edge {edge}");
+            assert!(cell >= 1 && gap >= 1 && x0 >= 0, "edge {edge}");
             assert!(x0 + 2 * cell + gap <= edge, "edge {edge}: the second column leaves the tile");
             assert!(y0 + 2 * cell + gap <= edge, "edge {edge}: the second row leaves the tile");
             let (_, _, flap_top, _) = frame(edge);
@@ -263,7 +268,7 @@ mod tests {
         let (m, back_top, flap_top, _) = frame(edge);
         let at = |x: i32, y: i32| px[(y * edge + x) as usize];
         assert_eq!(at(m + 6, m + 2), BACK, "the tab");
-        assert_eq!(at(edge - m - 6, back_top + 8), BACK, "the back panel beside the pictures");
+        assert_eq!(at(m + 1, back_top + 20), BACK, "the thin rim of the back panel beside the pictures");
         assert_eq!(at(edge / 2, edge - m - 5), FRONT, "the front flap");
         assert_eq!(at(edge / 2, flap_top), FRONT_LIGHT, "the light edge of the flap");
         assert_eq!(at(edge - m - 4, m + 1) >> 24, 0, "beside the tab nothing is drawn");

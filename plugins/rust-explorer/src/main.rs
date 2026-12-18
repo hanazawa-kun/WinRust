@@ -169,8 +169,12 @@ thread_local! {
     /// folder or a tab shows its pictures at once instead of asking the shell again.
     static THUMB_CACHE: RefCell<std::collections::HashMap<PathBuf, (i32, u64, u64)>> = RefCell::new(std::collections::HashMap::new());
     /// Where each folder was scrolled to when it was left (the top row of the details view).
-    static TOPS: RefCell<std::collections::HashMap<PathBuf, usize>> = RefCell::new(std::collections::HashMap::new());
-    static SELS: RefCell<std::collections::HashMap<PathBuf, SelMemo>> = RefCell::new(std::collections::HashMap::new()); // what each folder had selected when it was left
+    static TOPS: RefCell<Lru<usize>> = RefCell::new(Lru::new(400));
+    static SELS: RefCell<Lru<SelMemo>> = RefCell::new(Lru::new(400)); // what each folder had selected when it was left
+    /// Set by a tab switch for the `load` that follows: the folder is not "arrived at" from the one shown before (no Up
+    /// inference), and the tab's own memory (`TAB_WANT`) wins over the memory of the folder, which other tabs share.
+    static TAB_SWITCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TAB_WANT: RefCell<Option<TabMem>> = const { RefCell::new(None) };
     /// The selection the next reload of the same folder must show (a renamed file: its new name), instead of the one it had.
     static PENDING_SEL: RefCell<Option<SelMemo>> = const { RefCell::new(None) };
     /// Set while the selection is being changed by our own code (or fixed): the change notifications are not answered again.
@@ -209,7 +213,32 @@ fn follow_bin(list: HWND) {
 }
 /// What a folder had selected (names, in list order) and focused when it was left.
 #[derive(Clone, Default, Debug, PartialEq)]
-struct SelMemo { names: Vec<String>, focus: Option<String>, all: bool } // all: every file row was selected (Ctrl+A): no names kept
+struct SelMemo { names: Vec<String>, focus: Option<String>, all: bool, at: Option<usize> } // all: every file row was selected (Ctrl+A): no names kept; at: row index of the focus (the neighbour is focused when the file is gone)
+
+/// What one tab had in view when it was left: its folder, what was selected and focused there, the top row. Two tabs on the
+/// same folder each keep their own.
+#[derive(Clone, Debug)]
+struct TabMem { dir: PathBuf, sel: SelMemo, top: usize }
+
+/// One key per folder however it was typed: Windows paths ignore case, and "C:\\a\\" is "C:\\a".
+fn mem_key(p: &Path) -> String { p.to_string_lossy().trim_end_matches('\\').to_lowercase() }
+fn same_dir(a: &Path, b: &Path) -> bool { mem_key(a) == mem_key(b) }
+
+/// A map that drops the entry used longest ago when it is full (a full memory used to be wiped whole, taking the folder
+/// just left with it).
+struct Lru<V> { map: std::collections::HashMap<String, (u64, V)>, tick: u64, cap: usize }
+impl<V: Clone> Lru<V> {
+    fn new(cap: usize) -> Self { Lru { map: Default::default(), tick: 0, cap } }
+    fn get(&self, k: &str) -> Option<V> { self.map.get(k).map(|(_, v)| v.clone()) }
+    fn put(&mut self, k: String, v: V) {
+        self.tick += 1;
+        self.map.insert(k, (self.tick, v));
+        if self.map.len() > self.cap {
+            if let Some(old) = self.map.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) { self.map.remove(&old); }
+        }
+    }
+    fn remove(&mut self, k: &str) { self.map.remove(k); }
+}
 struct Row { name: String, dir: bool, size: u64, time: u64, icon: i32, thumb: i32, hdr: bool } // time: FILETIME ticks; thumb: -2 not asked, -1 asked, >=0 image-list index
 
 /// Back / forward trail of visited folders (one for the whole window, not per tab).
@@ -226,9 +255,9 @@ impl Hist {
     fn forward(&mut self) -> Option<PathBuf> { if self.pos + 1 < self.v.len() { self.pos += 1; Some(self.v[self.pos].clone()) } else { None } }
 }
 
-struct State { list: HWND, tab: HWND, edit: HWND, dir: PathBuf, rows: Vec<Row>, thumbs: bool, himl: isize, tabs: Vec<PathBuf>, active: usize, hist: Hist }
+struct State { list: HWND, tab: HWND, edit: HWND, dir: PathBuf, rows: Vec<Row>, thumbs: bool, himl: isize, tabs: Vec<PathBuf>, active: usize, hist: Hist, mem: Vec<Option<TabMem>> } // mem: one entry per tab, in step with `tabs`
 thread_local! {
-    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 } });
+    static ST: RefCell<State> = RefCell::new(State { list: 0 as _, tab: 0 as _, edit: 0 as _, dir: PathBuf::new(), rows: vec![], thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist { v: vec![], pos: 0 }, mem: vec![] });
 }
 static SORT_COL: AtomicUsize = AtomicUsize::new(0); // 0 name, 1 size, 2 modified
 static SORT_ASC: AtomicBool = AtomicBool::new(true);
@@ -1311,16 +1340,16 @@ fn set_text_if_changed(h: HWND, text: &str) {
 }
 
 /// Remembers the top row of the details view for the folder being left, so coming back (a tab, Back) shows the same place.
+/// Search results are no folder: their top row is not the folder's.
 fn tops_remember(list: HWND, dir: PathBuf) {
-    if dir.as_os_str().is_empty() || ST.with_borrow(|st| st.thumbs) { return; } // the icon view has no top row to ask for
+    if dir.as_os_str().is_empty() || ui::searching() || ST.with_borrow(|st| st.thumbs) { return; } // the icon view has no top row to ask for
     let top = put(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
-    TOPS.with_borrow_mut(|t| {
-        if top == 0 { t.remove(&dir); } else { if t.len() > 200 { t.clear(); } t.insert(dir, top); }
-    });
+    TOPS.with_borrow_mut(|t| { if top == 0 { t.remove(&mem_key(&dir)); } else { t.put(mem_key(&dir), top); } });
 }
 
-fn tops_restore(list: HWND, dir: &Path, n: usize) {
-    let top = TOPS.with_borrow(|t| t.get(dir).copied()).unwrap_or(0);
+fn tops_of(dir: &Path) -> usize { TOPS.with_borrow(|t| t.get(&mem_key(dir))).unwrap_or(0) }
+
+fn tops_restore(list: HWND, top: usize, n: usize) {
     if top == 0 || n == 0 || ST.with_borrow(|st| st.thumbs) { return; }
     let per = put(list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize;
     put(list, LVM_ENSUREVISIBLE, (top + per - 1).min(n - 1), 0); // the last row of that page in view puts `top` at the top
@@ -1333,10 +1362,12 @@ const SEL_KEEP: usize = 5000;
 fn sel_snapshot(list: HWND) -> SelMemo {
     ST.with_borrow(|st| {
         let name_at = |i: isize| usize::try_from(i).ok().and_then(|i| st.rows.get(i)).filter(|r| !r.hdr).map(|r| r.name.clone());
-        let focus = name_at(put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize));
+        let focus_row = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+        let focus = name_at(focus_row);
+        let at = focus.as_ref().and_then(|_| usize::try_from(focus_row).ok());
         let count = put(list, LVM_GETSELECTEDCOUNT, 0, 0).max(0) as usize;
         if count > 1 && count == st.rows.iter().filter(|r| !r.hdr).count() {
-            return SelMemo { names: Vec::new(), focus, all: true };
+            return SelMemo { names: Vec::new(), focus, all: true, at };
         }
         let mut names = Vec::new();
         let mut i = -1isize;
@@ -1345,7 +1376,7 @@ fn sel_snapshot(list: HWND) -> SelMemo {
             if i < 0 { break; }
             if let Some(n) = name_at(i) { names.push(n); }
         }
-        SelMemo { names, focus, all: false }
+        SelMemo { names, focus, all: false, at }
     })
 }
 
@@ -1354,17 +1385,36 @@ fn sel_remember(list: HWND, dir: PathBuf) {
     if dir.as_os_str().is_empty() || ui::searching() { return; }
     let memo = sel_snapshot(list);
     SELS.with_borrow_mut(|m| {
-        if memo.names.is_empty() && memo.focus.is_none() && !memo.all { m.remove(&dir); } else { if m.len() > 200 { m.clear(); } m.insert(dir, memo); }
+        if memo.names.is_empty() && memo.focus.is_none() && !memo.all { m.remove(&mem_key(&dir)); } else { m.put(mem_key(&dir), memo); }
     });
+}
+
+/// The parts of a path, split at `\\` or `/` (a drive "C:" is the first one), lower case when `fold`.
+fn path_parts(p: &Path, fold: bool) -> Vec<String> {
+    let s = p.to_string_lossy();
+    let s = if fold { s.to_lowercase() } else { s.into_owned() };
+    s.split(['\\', '/']).filter(|x| !x.is_empty()).map(str::to_string).collect()
+}
+
+/// The name of the part of `from` that lies directly inside `dir` (the folder we come out of), whatever the case of the path.
+fn child_under(dir: &Path, from: &Path) -> Option<String> {
+    let (d, f) = (path_parts(dir, true), path_parts(from, true));
+    if f.len() <= d.len() || f[..d.len()] != d[..] { return None; }
+    path_parts(from, false).into_iter().nth(d.len())
 }
 
 /// The rows to find again in `dir` after coming from `from`: what `dir` had selected when it was last left; a folder that was
 /// never left with a selection but holds the one we come out of (Up, a path part of the address pill) selects that one.
+/// This PC holds the drive we come out of.
 fn sel_wanted(dir: &Path, from: &Path, kept: Option<SelMemo>) -> Option<SelMemo> {
-    if kept.is_some() || from == dir || dir.as_os_str().is_empty() || this_pc(dir) { return kept; }
-    let child = from.strip_prefix(dir).ok()?.components().next()?;
-    let n = child.as_os_str().to_string_lossy().into_owned();
-    Some(SelMemo { names: vec![n.clone()], focus: Some(n), all: false })
+    if kept.is_some() || dir.as_os_str().is_empty() || same_dir(from, dir) { return kept; }
+    let n = if this_pc(dir) {
+        let drive = path_parts(from, false).into_iter().next().filter(|d| d.len() == 2 && d.ends_with(':'))?;
+        format!("{drive}\\")
+    } else {
+        child_under(dir, from)?
+    };
+    Some(SelMemo { names: vec![n.clone()], focus: Some(n), all: false, at: None })
 }
 
 /// Group headings ("Today", ...) are rows of the list but no files: a Shift range, Ctrl+A or an arrow key must never leave one
@@ -1446,6 +1496,13 @@ fn reveal_row(list: HWND, i: usize) {
     }
 }
 
+/// The real row (no group heading) at index `at`, else the next one after it, else the one before.
+fn nearest_row(rows: &[Row], at: usize) -> Option<usize> {
+    if rows.is_empty() { return None; }
+    let at = at.min(rows.len() - 1);
+    (at..rows.len()).chain((0..at).rev()).find(|&i| !rows[i].hdr)
+}
+
 /// Selects the rows of `memo` that `list` (already filled with the rows of the folder) has, focuses the remembered one, makes it
 /// the anchor of the next Shift click or Shift + arrow, and brings it into view. Returns whether a row was found.
 fn sel_apply(list: HWND, memo: &SelMemo) -> bool {
@@ -1458,6 +1515,11 @@ fn sel_apply(list: HWND, memo: &SelMemo) -> bool {
             let key = r.name.to_lowercase();
             if wanted.contains(&key) { picked.push(i); }
             if focus.is_none() && focus_key.as_deref() == Some(key.as_str()) { focus = Some(i); }
+        }
+        // the file that had the focus is gone (deleted, renamed, moved away): its neighbour takes the focus, so the view stays
+        // where the user was instead of jumping to the top
+        if focus.is_none() && picked.is_empty() && !memo.all && focus_key.is_some() {
+            focus = memo.at.and_then(|at| nearest_row(&st.rows, at));
         }
         (picked, focus, st.rows.len())
     });
@@ -1483,9 +1545,11 @@ fn sel_apply(list: HWND, memo: &SelMemo) -> bool {
     show.is_some()
 }
 
-/// Back in a folder: what was selected there is selected again, and in view.
-fn sel_restore(list: HWND, dir: &Path, from: &Path) -> bool {
-    let Some(memo) = sel_wanted(dir, from, SELS.with_borrow(|m| m.get(dir).cloned())) else { return false };
+/// Back in a folder: what was selected there is selected again, and in view. `own`: what the tab being shown had selected
+/// (it wins over the folder's memory, which every tab shares).
+fn sel_restore(list: HWND, dir: &Path, from: &Path, own: Option<SelMemo>) -> bool {
+    let kept = own.or_else(|| SELS.with_borrow(|m| m.get(&mem_key(dir))));
+    let Some(memo) = sel_wanted(dir, from, kept) else { return false };
     sel_apply(list, &memo)
 }
 
@@ -1514,7 +1578,12 @@ fn remember_view() {
 
 fn load(h: HWND, dir: PathBuf) {
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
-    let (same, left, list) = ST.with_borrow(|st| (st.dir == dir, st.dir.clone(), st.list)); // a reload keeps the scroll (#281)
+    let switching = TAB_SWITCH.replace(false);
+    let want = TAB_WANT.with_borrow_mut(Option::take).filter(|m| same_dir(&m.dir, &dir));
+    let was_search = ui::searching();
+    // a tab on the same folder is not a reload (its own selection comes back), and neither is the end of a search (the rows
+    // were the hits, the folder's own selection and place come back)
+    let (same, left, list) = ST.with_borrow(|st| (st.dir == dir && !switching && !was_search, st.dir.clone(), st.list)); // a reload keeps the scroll (#281)
     let quiet = !desk() && !same;
     // a reload of the same folder (F5, a change on disk, a finished copy): the selection, focus and anchor come back by name
     let keep = (same && !desk() && !ui::searching()).then(|| sel_snapshot(list));
@@ -1554,8 +1623,10 @@ fn load(h: HWND, dir: PathBuf) {
         if desk() { desk::fill(list, n); } else { put(list, LVM_SETITEMCOUNT, n, 0); }
     }
     if quiet {
-        tops_restore(list, &dir, n);
-        sel_restore(list, &dir, &left); // back in a folder: what was selected there is selected again, and in view
+        let (top, own) = match want { Some(m) => (m.top, Some(m.sel)), None => (tops_of(&dir), None) };
+        tops_restore(list, top, n);
+        let from = if switching { PathBuf::new() } else { left.clone() }; // a tab is not reached from the folder of the tab before it
+        sel_restore(list, &dir, &from, own); // back in a folder: what was selected there is selected again, and in view
         put(list, WM_SETREDRAW, 1, 0);
         unsafe { InvalidateRect(list, ptr::null(), 1) };
     }
@@ -1611,6 +1682,12 @@ fn search(h: HWND, q: &str) {
     let mut scope = settings::search_scope();
     if this_pc(&dir) { scope = finder::Scope::Drives; } // This PC has no folder of its own
     QUERY.set(q.to_string());
+    if !ui::searching() {
+        // the folder's selection and place, before the hits take the rows: the end of the search (or a Back to this folder) gets them back
+        let list = ST.with_borrow(|st| st.list);
+        tops_remember(list, dir.clone());
+        sel_remember(list, dir.clone());
+    }
     ui::set_search(Some(q.to_string()));
     let list = ST.with_borrow_mut(|st| { st.rows.clear(); st.list });
     list_view(list, false);
@@ -1863,14 +1940,14 @@ fn reachable(tabs: &[PathBuf]) -> Vec<bool> {
 /// Shows the restored tabs. A tab whose folder cannot be read right now (no access, a drive that went away) is dropped, the
 /// next one is tried, and when none opens the window shows `start`: a tab that stays blank is never left behind.
 fn open_restored(h: HWND, tabs: Vec<PathBuf>, active: usize, start: PathBuf) {
-    ST.with_borrow_mut(|st| { st.tabs = tabs; st.active = active; });
+    ST.with_borrow_mut(|st| { st.mem = vec![None; tabs.len()]; st.tabs = tabs; st.active = active; });
     loop {
         let (a, path) = ST.with_borrow(|st| (st.active, st.tabs[st.active].clone()));
         load(h, path.clone());
         if ST.with_borrow(|st| st.dir == path) { return; }
-        let left = ST.with_borrow_mut(|st| { st.tabs.remove(a); st.active = a.min(st.tabs.len().saturating_sub(1)); st.tabs.len() });
+        let left = ST.with_borrow_mut(|st| { st.tabs.remove(a); if a < st.mem.len() { st.mem.remove(a); } st.active = a.min(st.tabs.len().saturating_sub(1)); st.tabs.len() });
         if left == 0 {
-            ST.with_borrow_mut(|st| { st.tabs = vec![PathBuf::new()]; st.active = 0; });
+            ST.with_borrow_mut(|st| { st.tabs = vec![PathBuf::new()]; st.mem = vec![None]; st.active = 0; });
             load(h, start);
             return;
         }
@@ -1882,14 +1959,16 @@ fn tab_new(h: HWND) { tab_new_at(h, THIS_PC.into()); }
 
 /// Opens a new tab on `dir` and shows it.
 fn tab_new_at(h: HWND, dir: PathBuf) {
-    let tab = ST.with_borrow_mut(|st| { st.tabs.push(dir.clone()); st.active = st.tabs.len() - 1; st.tab });
+    tab_leave(); // the tab being left keeps its selection and place
+    let tab = ST.with_borrow_mut(|st| { st.mem_fit(); st.tabs.push(dir.clone()); st.mem.push(None); st.active = st.tabs.len() - 1; st.tab });
     tab_text(tab, 0, "", true);
+    TAB_SWITCH.set(true);
     load(h, dir);
 }
 
 /// Opens `dir` in a new tab, staying on the current one (middle click on a folder row).
 fn tab_open(dir: PathBuf) {
-    let tab = ST.with_borrow_mut(|st| { st.tabs.push(dir); st.tab });
+    let tab = ST.with_borrow_mut(|st| { st.mem_fit(); st.tabs.push(dir); st.mem.push(None); st.tab });
     tab_text(tab, 0, "", true); // insert: the bar repaints with the new tab, the listing stays
     session_save();
 }
@@ -1902,10 +1981,46 @@ fn open_in_new_tab(h: HWND, dirs: &[PathBuf]) {
     tab_show(h, last);
 }
 
-/// Shows tab `i`, whatever the window shows now.
+/// Shows tab `i`, whatever the window shows now. The tab being left keeps what it had selected and where it was scrolled to.
 fn tab_show(h: HWND, i: usize) {
-    let dir = ST.with_borrow_mut(|st| { if i >= st.tabs.len() { return None; } st.active = i; Some(st.tabs[i].clone()) });
-    if let Some(dir) = dir { load(h, dir); }
+    if ST.with_borrow(|st| i < st.tabs.len()) { tab_leave(); }
+    tab_show_left(h, i);
+}
+
+/// Shows tab `i` when the tab that was shown is already saved (or gone, as when it was closed).
+fn tab_show_left(h: HWND, i: usize) {
+    let shown = ST.with_borrow_mut(|st| {
+        if i >= st.tabs.len() { return None; }
+        st.mem_fit();
+        st.active = i;
+        Some((st.tabs[i].clone(), st.mem[i].clone()))
+    });
+    let Some((dir, mem)) = shown else { return };
+    TAB_SWITCH.set(true);
+    TAB_WANT.with_borrow_mut(|w| *w = mem); // load() uses it only when it is this very folder
+    load(h, dir);
+}
+
+impl State {
+    /// `mem` has one entry per tab.
+    fn mem_fit(&mut self) { self.mem.resize(self.tabs.len(), None); }
+}
+
+/// Saves what the shown tab has selected and focused, and its top row, into the tab: another tab on the same folder (or the
+/// same folder opened later in this one) must not take it away.
+fn tab_leave() {
+    let (list, dir, i, thumbs) = ST.with_borrow(|st| (st.list, st.dir.clone(), st.active, st.thumbs));
+    if dir.as_os_str().is_empty() || desk() { return; }
+    let (sel, top) = if ui::searching() {
+        // the rows are search hits: what the folder had before the search is its own
+        (SELS.with_borrow(|m| m.get(&mem_key(&dir))).unwrap_or_default(), tops_of(&dir))
+    } else {
+        (sel_snapshot(list), if thumbs { 0 } else { put(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize })
+    };
+    ST.with_borrow_mut(|st| {
+        st.mem_fit();
+        if let Some(m) = st.mem.get_mut(i) { *m = Some(TabMem { dir, sel, top }); }
+    });
 }
 
 /// A click on a tab. The tab that is already shown is left alone: reading the folder again made the list flash.
@@ -1927,7 +2042,9 @@ fn tab_close(h: HWND) {
 fn tab_close_at(h: HWND, i: usize) {
     let (tab, was_active) = ST.with_borrow_mut(|st| {
         if st.tabs.len() < 2 || i >= st.tabs.len() { return (st.tab, None); }
+        st.mem_fit();
         let gone = st.tabs.remove(i);
+        st.mem.remove(i);
         if !gone.as_os_str().is_empty() {
             CLOSED.with_borrow_mut(|c| { c.push(gone); if c.len() > 20 { c.remove(0); } });
         }
@@ -1936,7 +2053,7 @@ fn tab_close_at(h: HWND, i: usize) {
         (st.tab, Some(i == before))
     });
     match was_active {
-        Some(true) => { let a = ST.with_borrow(|st| st.active); tab_show(h, a); }
+        Some(true) => { let a = ST.with_borrow(|st| st.active); tab_show_left(h, a); } // the tab that was shown is gone: nothing to save
         Some(false) => { tab_text(tab, 0, "", false); session_save(); }
         None => {}
     }
@@ -1944,21 +2061,28 @@ fn tab_close_at(h: HWND, i: usize) {
 
 /// Another tab on the same folder, right of tab `i`, shown at once (the tab menu's Duplicate).
 fn tab_duplicate(h: HWND, i: usize) {
+    tab_leave(); // the copy starts with what the original has selected, and the original keeps it too
     let path = ST.with_borrow_mut(|st| {
+        st.mem_fit();
         let p = st.tabs.get(i)?.clone();
+        let mem = st.mem[i].clone();
         st.tabs.insert(i + 1, p.clone());
+        st.mem.insert(i + 1, mem);
         st.active = i + 1;
         Some(p)
     });
-    if let Some(p) = path { load(h, p); }
+    if path.is_some() { tab_show_left(h, i + 1); }
 }
 
 /// Moves tab `i` to place `to`; the active tab stays the same one.
 fn tab_move(i: usize, to: usize) {
     let tab = ST.with_borrow_mut(|st| {
         if i >= st.tabs.len() || to >= st.tabs.len() || i == to { return st.tab; }
+        st.mem_fit();
         let p = st.tabs.remove(i);
         st.tabs.insert(to, p);
+        let m = st.mem.remove(i);
+        st.mem.insert(to, m);
         st.active = if st.active == i { to } else if i < st.active && to >= st.active { st.active - 1 } else if i > st.active && to <= st.active { st.active + 1 } else { st.active };
         st.tab
     });
@@ -4294,7 +4418,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 let from = ST.with_borrow(|st| usize::try_from(it.iItem).ok().and_then(|i| st.rows.get(i)).map(|r| st.dir.join(&r.name)));
                                 if let Some(from) = from {
                                     if sh::rename(h as _, &from, &new).is_ok() && !desk() {
-                                        PENDING_SEL.with_borrow_mut(|p| *p = Some(SelMemo { names: vec![new.clone()], focus: Some(new.clone()), all: false }));
+                                        PENDING_SEL.with_borrow_mut(|p| *p = Some(SelMemo { names: vec![new.clone()], focus: Some(new.clone()), all: false, at: None }));
                                     }
                                 } // the shell reports failures itself
                                 PostMessageW(h, WM_APP, 0, 0); // reload after the edit control is gone
@@ -4581,7 +4705,7 @@ fn main() {
 mod tests {
     #[test]
     fn coming_back_up_selects_the_folder_we_left_unless_the_folder_has_its_own_memory() {
-        let memo = |n: &str| super::SelMemo { names: vec![n.into()], focus: Some(n.into()), all: false };
+        let memo = |n: &str| super::SelMemo { names: vec![n.into()], focus: Some(n.into()), all: false, at: None };
         let (a, deep) = (Path::new("C:\\a"), Path::new("C:\\a\\b\\c"));
         // Up / a path part of the address pill into a folder that remembers nothing: the folder we came out of
         assert_eq!(super::sel_wanted(a, deep, None), Some(memo("b")));
@@ -4593,6 +4717,45 @@ mod tests {
         assert_eq!(super::sel_wanted(a, a, None), None);
         assert_eq!(super::sel_wanted(a, Path::new(""), None), None);
         assert_eq!(super::sel_wanted(Path::new("C:\\"), Path::new("C:\\Users"), None), Some(memo("Users")));
+    }
+
+    #[test]
+    fn the_folder_we_come_out_of_is_found_whatever_the_case_of_the_path() {
+        let memo = |n: &str| super::SelMemo { names: vec![n.into()], focus: Some(n.into()), all: false, at: None };
+        // typed as c:\\users in the address bar, left as C:\\Users\\Bob
+        assert_eq!(super::sel_wanted(Path::new("c:\\users"), Path::new("C:\\Users\\Bob\\Docs"), None), Some(memo("Bob")));
+        assert_eq!(super::sel_wanted(Path::new("C:\\Users\\"), Path::new("C:\\users\\bob"), None), Some(memo("bob")));
+        // a sibling that only starts with the same letters is not inside it
+        assert_eq!(super::sel_wanted(Path::new("C:\\Use"), Path::new("C:\\Users\\Bob"), None), None);
+        // Up from a drive: This PC selects the drive
+        assert_eq!(super::sel_wanted(Path::new(super::THIS_PC), Path::new("d:\\Music"), None), Some(memo("d:\\")));
+        assert_eq!(super::sel_wanted(Path::new(super::THIS_PC), Path::new(super::THIS_PC), None), None);
+    }
+
+    #[test]
+    fn one_memory_key_per_folder_and_the_least_used_one_is_dropped_when_full() {
+        assert_eq!(super::mem_key(Path::new("C:\\A\\")), super::mem_key(Path::new("c:\\a")));
+        assert!(super::same_dir(Path::new("C:\\"), Path::new("c:")));
+        let mut m = super::Lru::new(3);
+        for k in ["a", "b", "c"] { m.put(k.into(), k.len()); }
+        m.put("a".into(), 7); // used again: "b" is now the oldest
+        m.put("d".into(), 1);
+        assert_eq!(m.get("b"), None);
+        assert_eq!((m.get("a"), m.get("c"), m.get("d")), (Some(7), Some(1), Some(1)));
+        m.remove("a");
+        assert_eq!(m.get("a"), None);
+    }
+
+    #[test]
+    fn a_deleted_focus_hands_it_to_the_next_row_and_never_to_a_heading() {
+        let row = |hdr: bool| super::Row { name: String::new(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr };
+        let rows = [row(true), row(false), row(false), row(true), row(false)];
+        assert_eq!(super::nearest_row(&rows, 2), Some(2));
+        assert_eq!(super::nearest_row(&rows, 3), Some(4), "a heading goes on to the next file");
+        assert_eq!(super::nearest_row(&rows, 0), Some(1));
+        assert_eq!(super::nearest_row(&rows, 99), Some(4), "the folder got shorter: the last file");
+        assert_eq!(super::nearest_row(&[row(true)], 0), None);
+        assert_eq!(super::nearest_row(&[], 0), None);
     }
 
     #[test]
