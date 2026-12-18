@@ -171,6 +171,12 @@ thread_local! {
     /// Where each folder was scrolled to when it was left (the top row of the details view).
     static TOPS: RefCell<std::collections::HashMap<PathBuf, usize>> = RefCell::new(std::collections::HashMap::new());
     static SELS: RefCell<std::collections::HashMap<PathBuf, SelMemo>> = RefCell::new(std::collections::HashMap::new()); // what each folder had selected when it was left
+    /// The selection the next reload of the same folder must show (a renamed file: its new name), instead of the one it had.
+    static PENDING_SEL: RefCell<Option<SelMemo>> = const { RefCell::new(None) };
+    /// Set while the selection is being changed by our own code (or fixed): the change notifications are not answered again.
+    static SEL_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The row that had the focus at the last change of a grouped list: tells which way a key moved over a heading.
+    static LAST_FOCUS: std::cell::Cell<isize> = const { std::cell::Cell::new(-1) };
 }
 const WM_GO: u32 = WM_APP + 1; // address bar: Enter (wp 13) / Esc (wp 27)
 static EDIT_OLD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -203,7 +209,7 @@ fn follow_bin(list: HWND) {
 }
 /// What a folder had selected (names, in list order) and focused when it was left.
 #[derive(Clone, Default, Debug, PartialEq)]
-struct SelMemo { names: Vec<String>, focus: Option<String> }
+struct SelMemo { names: Vec<String>, focus: Option<String>, all: bool } // all: every file row was selected (Ctrl+A): no names kept
 struct Row { name: String, dir: bool, size: u64, time: u64, icon: i32, thumb: i32, hdr: bool } // time: FILETIME ticks; thumb: -2 not asked, -1 asked, >=0 image-list index
 
 /// Back / forward trail of visited folders (one for the whole window, not per tab).
@@ -841,9 +847,9 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         let menu = CreatePopupMenu();
         menu::item(menu, 1, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新", es: "Actualizar", de: "Aktualisieren", fr: "Actualiser", tr: "Yenile", tw: "重新整理"), false);
         menu::item(menu, 91, "\u{E721}", search_tabs_label(), false); // used often: not tucked away in a submenu
-        menu::submenu(menu, "\u{E713}", t!("Параметры", "Settings"), settings_menu());
+        menu::item(menu, MENU_SETTINGS as usize, "\u{E713}", settings_label(), false); // one click, no submenu
         let id = menu::track(h, menu);
-        if id == 1 { ui::nav_refresh(); reload(h); } else if (50..=SETTINGS_LAST).contains(&id) { settings_action(h, id); }
+        if id == 1 { ui::nav_refresh(); reload(h); } else if id == MENU_SETTINGS { settings_popup(h); } else if (50..=SETTINGS_LAST).contains(&id) { settings_action(h, id); }
         return;
     }
     let m = CreatePopupMenu();
@@ -883,7 +889,8 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         menu::item(m, 13, "\u{E81C}", t!("Группировать по дате", "Group by date", ja: "日付でグループ化", pt: "Agrupar por data", zh: "按日期分组", es: "Agrupar por fecha", de: "Nach Datum gruppieren", fr: "Grouper par date", tr: "Tarihe göre grupla", tw: "依日期分組"), group_on());
         menu::item(m, 32, "\u{E737}", t!("Все папки в одном окне", "All folders in one window", ja: "すべてのフォルダーを 1 つのウィンドウで", pt: "Todas as pastas em uma janela", zh: "所有文件夹使用同一窗口", es: "Todas las carpetas en una ventana", de: "Alle Ordner in einem Fenster", fr: "Tous les dossiers dans une seule fenêtre", tr: "Tüm klasörler tek pencerede", tw: "所有資料夾使用同一視窗"), single_marker().exists());
         menu::item(m, 91, "\u{E721}", search_tabs_label(), false); // used often: not tucked away in a submenu
-        menu::submenu(m, "\u{E713}", t!("Параметры", "Settings"), settings_menu());
+        menu::sep(m);
+        menu::item(m, MENU_SETTINGS as usize, "\u{E713}", settings_label(), false); // one click (also the gear in the toolbar, Ctrl+,)
     } else {
         menu::item(m, 8, "\u{E8D2}", t!("Упорядочить значки по имени", "Sort icons by name", ja: "名前順にアイコンを並べ替え", pt: "Classificar ícones por nome", zh: "按名称排列图标", es: "Ordenar íconos por nombre", de: "Symbole nach Name sortieren", fr: "Trier les icônes par nom", tr: "Simgeleri ada göre sırala", tw: "依名稱排列圖示"), false);
         menu::item(m, 9, "\u{E787}", t!("Упорядочить значки по дате", "Sort icons by date", ja: "日付順にアイコンを並べ替え", pt: "Classificar ícones por data", zh: "按日期排列图标", es: "Ordenar íconos por fecha", de: "Symbole nach Datum sortieren", fr: "Trier les icônes par date", tr: "Simgeleri tarihe göre sırala", tw: "依日期排列圖示"), false);
@@ -921,6 +928,7 @@ unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
         33 | 34 => return open_admin(h, &dir, id == 34),
         35 => return winrust_common::settings::open("ms-settings:display"),
         36 => return winrust_common::settings::open("ms-settings:personalization"),
+        MENU_SETTINGS => return settings_popup(h),
         50..=SETTINGS_LAST => return settings_action(h, id),
         20..=23 => SORT_COL.store(id as usize - 20, Relaxed), // the reload below sorts again
         30 | 31 => SORT_ASC.store(id == 30, Relaxed),
@@ -1102,8 +1110,9 @@ fn select_row(name: &str) {
         put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize); // the shell selects it alone
         it.state = LVIS_SELECTED | LVIS_FOCUSED;
         put(list, LVM_SETITEMSTATE, i, &it as *const _ as isize);
-        put(list, LVM_ENSUREVISIBLE, i, 0);
+        put(list, LVM_SETSELECTIONMARK, 0, i as isize); // the next Shift click starts from here
     }
+    reveal_row(list, i);
 }
 
 /// Back / forward along the visited-folder trail.
@@ -1278,7 +1287,7 @@ thread_local!(static SEEN_CHANGE: std::cell::Cell<Option<std::time::SystemTime>>
 /// that would block renaming a parent or ejecting a drive.
 // shortcut: network folders (a dead share would stall the window) and FAT drives (no folder times) still need F5
 unsafe fn refresh_if_changed(h: HWND) {
-    let (list, dir, paths) = selected();
+    let (list, dir, _) = selected();
     if ui::searching() || this_pc(&dir) || in_zip() || sh::is_portable(&dir) || dir.to_string_lossy().starts_with(r"\\") { return; }
     let root: PathBuf = dir.components().take(2).collect();
     if windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(w(&root.to_string_lossy()).as_ptr()) == 4 { return; } // DRIVE_REMOTE
@@ -1288,13 +1297,7 @@ unsafe fn refresh_if_changed(h: HWND) {
         || IsWindowVisible(FindWindowW(w("#32768").as_ptr(), ptr::null())) != 0
         || put(list, LVM_GETEDITCONTROL, 0, 0) != 0;
     if busy { return; }
-    reload(h);
-    let again: Vec<usize> = ST.with_borrow(|st| st.rows.iter().enumerate().filter(|(_, r)| !r.hdr && paths.contains(&st.dir.join(&r.name))).map(|(i, _)| i).collect());
-    for i in again {
-        let mut item: LVITEMW = std::mem::zeroed();
-        (item.stateMask, item.state) = (LVIS_SELECTED, LVIS_SELECTED);
-        put(list, LVM_SETITEMSTATE, i, &item as *const _ as isize);
-    }
+    reload(h); // the reload of the same folder keeps what was selected, the focus, the anchor and the scroll
 }
 
 /// SetWindowText only when the text differs: a window that gets the same text again repaints for nothing.
@@ -1323,15 +1326,18 @@ fn tops_restore(list: HWND, dir: &Path, n: usize) {
     put(list, LVM_ENSUREVISIBLE, (top + per - 1).min(n - 1), 0); // the last row of that page in view puts `top` at the top
 }
 
-/// The most rows of one folder whose selection is kept: a select-all in a huge folder is not worth remembering row by row.
-const SEL_KEEP: usize = 64;
+/// The most file names of one folder whose selection is remembered one by one (a select-all is remembered as "all").
+const SEL_KEEP: usize = 5000;
 
-/// The folder the list leaves behind: which rows are selected and which has the focus, by name (a sort or a refill moves the
-/// rows, the names stay).
-fn sel_remember(list: HWND, dir: PathBuf) {
-    if dir.as_os_str().is_empty() || ui::searching() { return; }
-    let memo = ST.with_borrow(|st| {
+/// What the list has selected and focused right now, by name (a sort or a refill moves the rows, the names stay).
+fn sel_snapshot(list: HWND) -> SelMemo {
+    ST.with_borrow(|st| {
         let name_at = |i: isize| usize::try_from(i).ok().and_then(|i| st.rows.get(i)).filter(|r| !r.hdr).map(|r| r.name.clone());
+        let focus = name_at(put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize));
+        let count = put(list, LVM_GETSELECTEDCOUNT, 0, 0).max(0) as usize;
+        if count > 1 && count == st.rows.iter().filter(|r| !r.hdr).count() {
+            return SelMemo { names: Vec::new(), focus, all: true };
+        }
         let mut names = Vec::new();
         let mut i = -1isize;
         while names.len() < SEL_KEEP {
@@ -1339,11 +1345,16 @@ fn sel_remember(list: HWND, dir: PathBuf) {
             if i < 0 { break; }
             if let Some(n) = name_at(i) { names.push(n); }
         }
-        let focus = name_at(put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize));
-        SelMemo { names, focus }
-    });
+        SelMemo { names, focus, all: false }
+    })
+}
+
+/// The folder the list leaves behind: which rows are selected and which has the focus.
+fn sel_remember(list: HWND, dir: PathBuf) {
+    if dir.as_os_str().is_empty() || ui::searching() { return; }
+    let memo = sel_snapshot(list);
     SELS.with_borrow_mut(|m| {
-        if memo.names.is_empty() && memo.focus.is_none() { m.remove(&dir); } else { if m.len() > 200 { m.clear(); } m.insert(dir, memo); }
+        if memo.names.is_empty() && memo.focus.is_none() && !memo.all { m.remove(&dir); } else { if m.len() > 200 { m.clear(); } m.insert(dir, memo); }
     });
 }
 
@@ -1353,32 +1364,129 @@ fn sel_wanted(dir: &Path, from: &Path, kept: Option<SelMemo>) -> Option<SelMemo>
     if kept.is_some() || from == dir || dir.as_os_str().is_empty() || this_pc(dir) { return kept; }
     let child = from.strip_prefix(dir).ok()?.components().next()?;
     let n = child.as_os_str().to_string_lossy().into_owned();
-    Some(SelMemo { names: vec![n.clone()], focus: Some(n) })
+    Some(SelMemo { names: vec![n.clone()], focus: Some(n), all: false })
 }
 
-/// Selects the remembered rows of the folder just listed and brings the focused one into view (about the middle of the page, so
-/// what is around it shows too). Returns whether a row was found.
-fn sel_restore(list: HWND, dir: &Path, from: &Path) -> bool {
-    let Some(memo) = sel_wanted(dir, from, SELS.with_borrow(|m| m.get(dir).cloned())) else { return false };
+/// Group headings ("Today", ...) are rows of the list but no files: a Shift range, Ctrl+A or an arrow key must never leave one
+/// selected (the status line would count it and a delete would aim at it). A key that lands on a heading goes on to the next
+/// real row, in the direction it was going.
+fn sel_fix_headers(list: HWND) {
+    if SEL_GUARD.get() { return; }
+    let heads: Vec<usize> = ST.with(|c| c.try_borrow().map(|st| {
+        if st.rows.first().is_some_and(|r| r.hdr) { st.rows.iter().enumerate().filter(|(_, r)| r.hdr).map(|(i, _)| i).collect() } else { Vec::new() }
+    }).unwrap_or_default());
+    if heads.is_empty() { return; }
+    SEL_GUARD.set(true);
+    unsafe {
+        let mut item: LVITEMW = std::mem::zeroed();
+        let mut dropped = false;
+        for &i in &heads {
+            if put(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0 {
+                item.stateMask = LVIS_SELECTED;
+                item.state = 0;
+                put(list, LVM_SETITEMSTATE, i, &item as *const _ as isize);
+                dropped = true;
+            }
+        }
+        let focus = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize);
+        let pointer = GetKeyState(0x01) < 0 || GetKeyState(0x02) < 0; // VK_LBUTTON / VK_RBUTTON: a click on a heading just selects nothing
+        let on_head = usize::try_from(focus).ok().is_some_and(|f| heads.binary_search(&f).is_ok());
+        if on_head && !pointer {
+            let (f, prev) = (focus as usize, LAST_FOCUS.get());
+            let down = prev < 0 || focus > prev;
+            let n = ST.with(|c| c.try_borrow().map_or(0, |st| st.rows.len()));
+            let next = |from: usize, down: bool| -> Option<usize> {
+                let mut k = from;
+                loop {
+                    k = if down { k + 1 } else { k.checked_sub(1)? };
+                    if k >= n { return None; }
+                    if heads.binary_search(&k).is_err() { return Some(k); }
+                }
+            };
+            if let Some(t) = next(f, down).or_else(|| next(f, !down)) {
+                item.stateMask = if dropped { LVIS_SELECTED | LVIS_FOCUSED } else { LVIS_FOCUSED };
+                item.state = if dropped { LVIS_SELECTED | LVIS_FOCUSED } else { LVIS_FOCUSED };
+                put(list, LVM_SETITEMSTATE, t, &item as *const _ as isize);
+                put(list, LVM_ENSUREVISIBLE, t, 0);
+            }
+        }
+        LAST_FOCUS.set(put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize));
+    }
+    SEL_GUARD.set(false);
+}
+
+/// Brings row `i` into view; a row that was out of sight lands in about the middle of the page (details and thumbnail views).
+fn reveal_row(list: HWND, i: usize) {
+    unsafe {
+        let icons = put(list, LVM_GETVIEW, 0, 0) == LV_VIEW_ICON as isize;
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(list, &mut cr);
+        let head = if icons { 0 } else {
+            let hdr = put(list, LVM_GETHEADER, 0, 0) as HWND;
+            let mut hr: RECT = std::mem::zeroed();
+            if !hdr.is_null() && GetWindowRect(hdr, &mut hr) != 0 { hr.bottom - hr.top } else { 0 }
+        };
+        let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+        let seen = |r: &RECT| r.top >= head && r.bottom <= cr.bottom;
+        if put(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize) != 0 && seen(&r) { return; } // already in view: the scroll stays
+        if icons {
+            put(list, LVM_ENSUREVISIBLE, i, 0);
+            r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+            if put(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize) != 0 {
+                let dy = (r.top + r.bottom) / 2 - (head + cr.bottom) / 2;
+                if dy != 0 { put(list, LVM_SCROLL, 0, dy as isize); }
+            }
+        } else {
+            let (top, per, n) = (put(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize, put(list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize, put(list, LVM_GETITEMCOUNT, 0, 0).max(1) as usize);
+            if i < top || i >= top + per {
+                put(list, LVM_ENSUREVISIBLE, (i + per / 2).min(n - 1), 0); // the row in the middle of the page puts `i` about there
+            }
+            put(list, LVM_ENSUREVISIBLE, i, 0);
+        }
+    }
+}
+
+/// Selects the rows of `memo` that `list` (already filled with the rows of the folder) has, focuses the remembered one, makes it
+/// the anchor of the next Shift click or Shift + arrow, and brings it into view. Returns whether a row was found.
+fn sel_apply(list: HWND, memo: &SelMemo) -> bool {
+    let focus_key = memo.focus.as_ref().map(|f| f.to_lowercase());
+    let wanted: std::collections::HashSet<String> = if memo.all { Default::default() } else { memo.names.iter().map(|n| n.to_lowercase()).collect() };
     let (picked, focus, n) = ST.with_borrow(|st| {
         let (mut picked, mut focus) = (Vec::new(), None);
+        if wanted.is_empty() && focus_key.is_none() { return (picked, focus, st.rows.len()); }
         for (i, r) in st.rows.iter().enumerate().filter(|(_, r)| !r.hdr) {
-            if memo.names.iter().any(|n| n.eq_ignore_ascii_case(&r.name)) { picked.push(i); }
-            if focus.is_none() && memo.focus.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&r.name)) { focus = Some(i); }
+            let key = r.name.to_lowercase();
+            if wanted.contains(&key) { picked.push(i); }
+            if focus.is_none() && focus_key.as_deref() == Some(key.as_str()) { focus = Some(i); }
         }
         (picked, focus, st.rows.len())
     });
-    let Some(show) = focus.or(picked.first().copied()) else { return false };
+    if n == 0 { return false; }
     let state = |on: u32| { let mut it: LVITEMW = unsafe { std::mem::zeroed() }; it.stateMask = LVIS_SELECTED | LVIS_FOCUSED; it.state = on; it };
-    for &i in &picked { put(list, LVM_SETITEMSTATE, i, &state(LVIS_SELECTED) as *const _ as isize); }
-    put(list, LVM_SETITEMSTATE, show, &state(if picked.contains(&show) { LVIS_SELECTED | LVIS_FOCUSED } else { LVIS_FOCUSED }) as *const _ as isize);
-    // already in view (the scroll was kept): leave it; else the row lands in the middle of the page, not at its edge
-    let (top, per) = (put(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize, put(list, LVM_GETCOUNTPERPAGE, 0, 0).max(1) as usize);
-    if show < top || show >= top + per {
-        put(list, LVM_ENSUREVISIBLE, (show + per / 2).min(n.saturating_sub(1)), 0);
-        put(list, LVM_ENSUREVISIBLE, show, 0);
+    SEL_GUARD.set(true); // one change notification for the whole job, not one per row
+    if memo.all {
+        let mut it: LVITEMW = unsafe { std::mem::zeroed() };
+        it.stateMask = LVIS_SELECTED;
+        it.state = LVIS_SELECTED;
+        put(list, LVM_SETITEMSTATE, usize::MAX, &it as *const _ as isize);
     }
-    true
+    for &i in &picked { put(list, LVM_SETITEMSTATE, i, &state(LVIS_SELECTED) as *const _ as isize); }
+    let show = focus.or(picked.first().copied());
+    if let Some(show) = show {
+        let on = memo.all || picked.contains(&show);
+        put(list, LVM_SETITEMSTATE, show, &state(if on { LVIS_SELECTED | LVIS_FOCUSED } else { LVIS_FOCUSED }) as *const _ as isize);
+        put(list, LVM_SETSELECTIONMARK, 0, show as isize); // the anchor of the next Shift range
+    }
+    SEL_GUARD.set(false);
+    sel_fix_headers(list); // a select-all took the headings too
+    if let Some(show) = show { reveal_row(list, show); }
+    show.is_some()
+}
+
+/// Back in a folder: what was selected there is selected again, and in view.
+fn sel_restore(list: HWND, dir: &Path, from: &Path) -> bool {
+    let Some(memo) = sel_wanted(dir, from, SELS.with_borrow(|m| m.get(dir).cloned())) else { return false };
+    sel_apply(list, &memo)
 }
 
 fn current_view() -> folder_view::View {
@@ -1408,6 +1516,9 @@ fn load(h: HWND, dir: PathBuf) {
     let seen = changed_at(&dir); // taken before reading, so a change in between is not missed
     let (same, left, list) = ST.with_borrow(|st| (st.dir == dir, st.dir.clone(), st.list)); // a reload keeps the scroll (#281)
     let quiet = !desk() && !same;
+    // a reload of the same folder (F5, a change on disk, a finished copy): the selection, focus and anchor come back by name
+    let keep = (same && !desk() && !ui::searching()).then(|| sel_snapshot(list));
+    if !same { PENDING_SEL.with_borrow_mut(|p| *p = None); } // another folder: a rename of the old one is no longer to be shown
     if quiet { tops_remember(list, left.clone()); sel_remember(list, left.clone()); } // before the view of the next folder replaces this one
     let before = current_view();
     // another folder, or back from search results: the folder's own sort and view
@@ -1437,6 +1548,7 @@ fn load(h: HWND, dir: PathBuf) {
         none.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
         put(list, LVM_SETITEMSTATE, usize::MAX, &none as *const _ as isize); // rows moved: selection would hit others
         put(list, LVM_SETITEMCOUNT, n, 2); // LVSICF_NOSCROLL
+        if let Some(memo) = PENDING_SEL.with_borrow_mut(Option::take).or(keep) { sel_apply(list, &memo); }
     } else {
         put(list, LVM_DELETEALLITEMS, 0, 0);
         if desk() { desk::fill(list, n); } else { put(list, LVM_SETITEMCOUNT, n, 0); }
@@ -1958,7 +2070,7 @@ fn tab_menu(h: HWND, i: usize) {
         add(9, "\u{E7A7}", t!("Открыть закрытую вкладку (Ctrl+Shift+T)", "Reopen closed tab (Ctrl+Shift+T)"), can_reopen);
         menu::sep(m);
         add(15, "\u{E8C8}", t!("Копировать путь вкладки", "Copy this tab's path"), true);
-        tab_tools(m);
+        tab_tools(m, true, false);
         match menu::track(h, m) {
             1 => tab_new(h),
             2 => tab_duplicate(h, i),
@@ -1977,6 +2089,10 @@ fn tab_menu(h: HWND, i: usize) {
 
 /// The highest item id of the View / Settings menus that settings_action answers.
 const SETTINGS_LAST: i32 = 106;
+/// The "Settings" entry of the folder menu: it opens the Settings menu itself (no submenu to dig into).
+const MENU_SETTINGS: i32 = 110;
+
+fn settings_label() -> &'static str { t!("Параметры (Ctrl+,)", "Settings (Ctrl+,)") }
 
 fn search_tabs_label() -> &'static str { t!("Поиск вкладок (Ctrl+P)", "Search tabs (Ctrl+P)") }
 
@@ -2000,16 +2116,34 @@ unsafe fn tab_width_menu(m: HMENU) {
     }
 }
 
-/// Tab search, export and import: ids 87..=91, shared by the tab menu and the Settings menu.
-unsafe fn tab_tools(m: HMENU) {
+/// Tab export / import (ids 87..=90) and, with `search`, the tab search (91): shared by the tab menu and the Settings menu.
+/// `flat`: the width choices are listed right here under headings (Settings), not in three more submenus (the tab menu).
+unsafe fn tab_tools(m: HMENU, search: bool, flat: bool) {
     unsafe {
-        menu::item(m, 91, "\u{E721}", t!("Поиск вкладок (Ctrl+P)", "Search tabs (Ctrl+P)"), false);
+        if search { menu::item(m, 91, "\u{E721}", t!("Поиск вкладок (Ctrl+P)", "Search tabs (Ctrl+P)"), false); }
         menu::item(m, 87, "\u{EDE1}", t!("Экспорт вкладок в файл…", "Export tabs to a file…"), false);
         menu::item(m, 88, "\u{E8C8}", t!("Копировать пути всех вкладок", "Copy all tab paths"), false);
         menu::item(m, 89, "\u{E8B5}", t!("Импорт вкладок из файла…", "Import tabs from a file…"), false);
         menu::item(m, 90, "\u{E77F}", t!("Импорт вкладок из буфера обмена", "Import tabs from the clipboard"), false);
         menu::sep(m);
-        tab_width_menu(m);
+        if flat { tab_width_flat(m) } else { tab_width_menu(m) }
+    }
+}
+
+/// The tab widths of the Settings menu: one list with a heading over each group of choices (ids 93..=106).
+unsafe fn tab_width_flat(m: HMENU) {
+    use settings::{TAB_FIXED_PRESETS, TAB_MAX_PRESETS, TAB_MIN_PRESETS};
+    unsafe {
+        menu::item(m, 93, "\u{E8A9}", t!("Адаптивная: по длине имени папки", "Adaptive: follows the folder name"), settings::tab_adaptive());
+        menu::item(m, 94, "\u{E8A9}", t!("Фиксированная: одна ширина для всех", "Fixed: one width for all tabs"), !settings::tab_adaptive());
+        let group = |title: &str, first: usize, list: &[i32; 4], now: i32| {
+            menu::sep(m);
+            menu::item_off(m, 0, "\u{E8A9}", title);
+            for (k, px) in list.iter().enumerate() { menu::item(m, first + k, "\u{E8A9}", &format!("{px} px"), now == *px); }
+        };
+        group(t!("Минимальная ширина (адаптивная)", "Minimum width (adaptive)"), 95, &TAB_MIN_PRESETS, settings::tab_min());
+        group(t!("Максимальная ширина (длинные имена)", "Maximum width (long names)"), 99, &TAB_MAX_PRESETS, settings::tab_max());
+        group(t!("Ширина при фиксированной", "Width when fixed"), 103, &TAB_FIXED_PRESETS, settings::tab_fixed());
     }
 }
 
@@ -2162,22 +2296,22 @@ fn natural_label() -> &'static str {
     t!("Естественная сортировка имён (файл2 раньше файл10)", "Natural sort of names (file2 before file10)", ja: "名前を自然順で並べ替え (file2 → file10)", pt: "Ordem natural dos nomes (file2 antes de file10)", zh: "名称自然排序 (file2 在 file10 之前)", es: "Orden natural de nombres (file2 antes de file10)", de: "Natürliche Namenssortierung (file2 vor file10)", fr: "Tri naturel des noms (file2 avant file10)")
 }
 
-/// The Settings submenu of the folder menu (also Ctrl+,).
+/// The Settings menu: the gear in the toolbar, "Settings" in the folder menu, Ctrl+,. Every entry once, at most one submenu deep.
 fn settings_menu() -> HMENU {
     unsafe {
         let s = CreatePopupMenu();
-        menu::item(s, 91, "\u{E721}", search_tabs_label(), false);
-        menu::sep(s);
+        // how folders open and list
         menu::item(s, 50, "\u{E81C}", t!("Восстанавливать вкладки при запуске", "Restore last session on start"), settings::restore_session());
         menu::item(s, 68, "\u{E8D2}", natural_label(), settings::natural_sort());
+        menu::item(s, 83, "\u{E7B3}", t!("Показывать скрытые файлы и папки (Ctrl+H)", "Show hidden files and folders (Ctrl+H)"), settings::show_hidden());
         let open = CreatePopupMenu();
         let mode = settings::open_mode();
         menu::item(open, 69, "\u{E8E5}", t!("Авто: программа, выбранная в Windows, иначе встроенный просмотр", "Auto: the program chosen in Windows, else the built-in viewer"), mode == settings::OpenMode::Auto);
         menu::item(open, 70, "\u{E8E5}", t!("Всегда программа Windows по умолчанию", "Always the Windows default program"), mode == settings::OpenMode::System);
         menu::item(open, 71, "\u{E8E5}", t!("Всегда встроенный просмотр (картинки, .zip как папка)", "Always the built-in viewer (pictures, .zip as a folder)"), mode == settings::OpenMode::Builtin);
         menu::submenu(s, "\u{E8E5}", t!("Открытие картинок и .zip", "Open pictures and .zip with"), open);
-        menu::item(s, 83, "\u{E7B3}", t!("Показывать скрытые файлы и папки (Ctrl+H)", "Show hidden files and folders (Ctrl+H)"), settings::show_hidden());
         menu::sep(s);
+        // what a folder starts with
         let def = settings::default_view();
         let sort = CreatePopupMenu();
         let cols = [t!("По имени", "Name"), t!("По дате изменения", "Date modified"), t!("По типу", "Type"), t!("По размеру", "Size")];
@@ -2194,13 +2328,15 @@ fn settings_menu() -> HMENU {
         menu::item(s, 81, "\u{E74E}", t!("Сделать текущий вид видом по умолчанию", "Use this folder's sort and view as default"), false);
         menu::item(s, 82, "\u{E777}", t!("Применить вид по умолчанию ко всем папкам", "Apply the default to all folders"), false);
         menu::sep(s);
+        // search and tabs
         let scope = CreatePopupMenu();
         scope_items(scope);
         menu::submenu(s, "\u{E721}", t!("Область поиска", "Search scope"), scope);
         let tabs = CreatePopupMenu();
-        tab_tools(tabs);
+        tab_tools(tabs, true, true);
         menu::submenu(s, "\u{E8A7}", t!("Вкладки", "Tabs"), tabs);
         menu::sep(s);
+        // thumbnails and rows
         view_options(s);
         menu::sep(s);
         menu::item(s, 64, "\u{E777}", t!("Сбросить параметры", "Reset settings"), false);
@@ -3872,6 +4008,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     6 => { if let Some(p) = up_target(&cur_dir()) { load(h, p) } }
                     7 => { ui::nav_refresh(); reload(h) }
                     8 => view_menu(h),
+                    46 => settings_popup(h), // the gear button of the toolbar
                     40 => tab_menu(h, lp as usize), // right click on a tab
                     24 => scope_menu(h), // right click on the magnifier
                     41 => tab_move((lp >> 16) as usize, (lp & 0xFFFF) as usize), // a tab dragged along the bar
@@ -3924,7 +4061,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let list = ST.with_borrow(|st| st.list);
                 match nm.code {
                     NM_CUSTOMDRAW if nm.hwndFrom == list && !desk() => return ui::list_draw(lp), // the rows are painted by hand
-                    LVN_ITEMCHANGED | LVN_ODSTATECHANGED => { ui::status_dirty(h); if desk() { desk_alpha::request_render(list); } }
+                    LVN_ITEMCHANGED | LVN_ODSTATECHANGED => {
+                        if nm.hwndFrom == list && !desk() { sel_fix_headers(list); }
+                        ui::status_dirty(h);
+                        if desk() { desk_alpha::request_render(list); }
+                    }
                     // typing a letter jumps to the next row that starts with it (#81): a virtual list asks us to search
                     LVN_ODFINDITEMW if nm.hwndFrom == list => {
                         let f = &*(lp as *const NMLVFINDITEMW);
@@ -4089,7 +4230,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             0x1B if ui::searching() => {} // Esc again: back to the folder (the reload below)
                             0x2E if !paths.is_empty() && !in_zip() => { let _ = sh::fileop(h, if shift { sh::Op::Erase } else { sh::Op::Delete }, &paths, &dir); }
                             // Space: a quick look. Pictures open in photoview, videos / text / anything else in its default app
-                            0x20 if !desk() => if let Some(p) = paths.first().filter(|p| p.is_file()) { activate(h, p.clone(), false); },
+                            // Ctrl+Space / Shift+Space belong to the list (toggle / extend the selection): they are no quick look
+                            0x20 if !desk() && !ctrl && !shift => { if let Some(p) = paths.first().filter(|p| p.is_file()) { activate(h, p.clone(), false); } return 0; }
                             0x71 if !this_pc(&dir) && !in_zip() => {
                                 let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
                                 if i >= 0 { put(list, LVM_EDITLABELW, i as usize, 0); }
@@ -4150,7 +4292,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             // reject separators so a rename can never move the item
                             if !new.is_empty() && !new.contains(['\\', '/', ':']) {
                                 let from = ST.with_borrow(|st| usize::try_from(it.iItem).ok().and_then(|i| st.rows.get(i)).map(|r| st.dir.join(&r.name)));
-                                if let Some(from) = from { let _ = sh::rename(h as _, &from, &new); } // the shell reports failures itself
+                                if let Some(from) = from {
+                                    if sh::rename(h as _, &from, &new).is_ok() && !desk() {
+                                        PENDING_SEL.with_borrow_mut(|p| *p = Some(SelMemo { names: vec![new.clone()], focus: Some(new.clone()), all: false }));
+                                    }
+                                } // the shell reports failures itself
                                 PostMessageW(h, WM_APP, 0, 0); // reload after the edit control is gone
                             }
                         }
@@ -4435,7 +4581,7 @@ fn main() {
 mod tests {
     #[test]
     fn coming_back_up_selects_the_folder_we_left_unless_the_folder_has_its_own_memory() {
-        let memo = |n: &str| super::SelMemo { names: vec![n.into()], focus: Some(n.into()) };
+        let memo = |n: &str| super::SelMemo { names: vec![n.into()], focus: Some(n.into()), all: false };
         let (a, deep) = (Path::new("C:\\a"), Path::new("C:\\a\\b\\c"));
         // Up / a path part of the address pill into a folder that remembers nothing: the folder we came out of
         assert_eq!(super::sel_wanted(a, deep, None), Some(memo("b")));

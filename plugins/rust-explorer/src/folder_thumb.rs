@@ -1,5 +1,6 @@
 //! The picture of a folder in the thumbnail view: up to four pictures picked at random from inside it, as a 2 x 2 mosaic, so a
-//! folder tells what it holds without being opened. The picking, the mosaic and the pixel conversion live here; the shell
+//! folder tells what it holds without being opened. The mosaic sits in a solid yellow folder (back, tab and front flap, the
+//! colours of the Windows 11 folder), so a folder can never be taken for a picture. The picking, the mosaic and the pixel conversion live here; the shell
 //! thumbnails of the pictures are asked for by `sh::folder_mosaic` (main.rs), which hands them over as `Cell`s.
 //!
 //! Pixels are 0xAARRGGBB with premultiplied alpha (what the shell's thumbnails and the image list use).
@@ -12,9 +13,12 @@ const PICTURES: [&str; 11] = ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "tif",
 /// A folder with more entries than this is only read up to here: the mosaic must not wait for a huge listing.
 const SCAN_LIMIT: usize = 4000;
 
-/// What is under the cells: the card the mosaic sits on, and a cell that has no picture.
-const PLATE: u32 = 0x382C_2C2C;
-const EMPTY: u32 = 0x503C_3C3C;
+/// The folder: its back and tab (amber), its front flap (yellow) with a light edge on top, and a cell that has no picture.
+/// All opaque, like the folder of Windows 11.
+const BACK: u32 = 0xFFE2A62B;
+const FRONT: u32 = 0xFFFFCB3F;
+const FRONT_LIGHT: u32 = 0xFFFFE27D;
+const EMPTY: u32 = 0xFFF1D58A;
 /// A picture with see-through parts is laid on this grey, so the cell is solid.
 const BACKDROP: u32 = 0x2B;
 
@@ -75,11 +79,29 @@ pub fn pick_with(dir: &Path, n: usize, seed: u64) -> Vec<PathBuf> {
     kept
 }
 
-/// (edge of a cell, left / top of the grid, gap between the cells) for a mosaic `edge` px square.
+/// Where the parts of the folder lie in a tile `edge` px square: (margin, top of the back panel, top of the front flap, corner radius).
+fn frame(edge: i32) -> (i32, i32, i32, i32) {
+    let m = (edge / 16).max(2);
+    let tab = (edge / 11).max(3);
+    let flap = (edge * 15 / 100).max(4);
+    (m, m + tab, edge - m - flap, (edge / 14).max(2))
+}
+
+/// (edge of a cell, left of the grid, gap between the cells) for a tile `edge` px square: the grid lies in the back panel, the
+/// front flap covers a little of the lower cells. The top of the grid is `grid_top`.
 pub fn geometry(edge: i32) -> (i32, i32, i32) {
-    let (margin, gap) = ((edge / 16).max(2), (edge / 32).max(2));
-    let cell = ((edge - 2 * margin - gap) / 2).max(1);
-    (cell, (edge - (2 * cell + gap)) / 2, gap)
+    let e = edge.max(8);
+    let (m, back_top, _, _) = frame(e);
+    let (gap, pad) = ((e / 32).max(2), (e / 20).max(2));
+    let room = (e - 2 * (m + pad)).min((e - m) - (back_top + pad));
+    let cell = ((room - gap) / 2).max(1);
+    (cell, (e - (2 * cell + gap)) / 2, gap)
+}
+
+/// The top of the grid of `geometry`.
+pub fn grid_top(edge: i32) -> i32 {
+    let e = edge.max(8);
+    frame(e).1 + (e / 20).max(2)
 }
 
 fn argb(a: u32, r: u32, g: u32, b: u32) -> u32 { a << 24 | r << 16 | g << 8 | b }
@@ -99,24 +121,44 @@ fn sample(c: &Cell, u: f32, v: f32) -> [f32; 4] {
     out
 }
 
-/// Is (x, y) inside a w x h box whose corners are rounded with radius r?
-fn in_round(x: i32, y: i32, w: i32, h: i32, r: i32) -> bool {
-    if x < 0 || y < 0 || x >= w || y >= h { return false; }
-    let (cx, cy) = (if x < r { r } else if x >= w - r { w - 1 - r } else { x }, if y < r { r } else if y >= h - r { h - 1 - r } else { y });
-    let (dx, dy) = (x - cx, y - cy);
-    dx * dx + dy * dy <= r * r
+/// How much of pixel (x, y) a rounded rectangle [x0, x1) x [y0, y1) covers (0..=1): its edge is one pixel soft.
+fn round_cover(x: i32, y: i32, x0: i32, y0: i32, x1: i32, y1: i32, r: i32) -> f32 {
+    let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+    let (cx, cy) = ((x0 + x1) as f32 / 2.0, (y0 + y1) as f32 / 2.0);
+    let (hx, hy) = ((x1 - x0) as f32 / 2.0, (y1 - y0) as f32 / 2.0);
+    let r = (r as f32).min(hx).min(hy).max(0.0);
+    let (qx, qy) = ((px - cx).abs() - (hx - r), (py - cy).abs() - (hy - r));
+    let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
+    (0.5 - d).clamp(0.0, 1.0)
 }
 
-/// The mosaic: a soft card, and on it the pictures, each cropped square from its middle, in a 2 x 2 grid. A cell that has no
-/// picture stays an empty, softer square.
+/// The opaque colour `src` laid over the (premultiplied) pixel `dst`, `cover` of it.
+fn over(dst: u32, src: u32, cover: f32) -> u32 {
+    if cover <= 0.0 { return dst; }
+    let a = cover.min(1.0);
+    let mix = |s: u32, d: u32| (s as f32 * a + d as f32 * (1.0 - a)).round() as u32;
+    argb(mix(255, dst >> 24), mix((src >> 16) & 255, (dst >> 16) & 255), mix((src >> 8) & 255, (dst >> 8) & 255), mix(src & 255, dst & 255))
+}
+
+/// The folder: its back with the tab, on it the pictures, each cropped square from its middle, in a 2 x 2 grid, and the front
+/// flap over the foot of the lower pictures. A cell that has no picture stays an empty, pale square. Outside the folder the
+/// tile is see-through.
 pub fn compose(cells: &[Cell], edge: i32) -> Vec<u32> {
     let e = edge.max(8);
     let mut out = vec![0u32; (e * e) as usize];
-    let round = e / 10;
-    for y in 0..e { for x in 0..e { if in_round(x, y, e, e, round) { out[(y * e + x) as usize] = PLATE; } } }
+    let (m, back_top, flap_top, r) = frame(e);
+    let tab_right = m + e * 2 / 5;
+    for y in 0..e { for x in 0..e {
+        let panel = round_cover(x, y, m, back_top, e - m, e - m, r);
+        let tab = round_cover(x, y, m, m, tab_right, back_top + 2 * r, r); // runs down behind the panel: no notch where the two meet
+        let i = (y * e + x) as usize;
+        out[i] = over(out[i], BACK, panel.max(tab));
+    } }
     let (cell, x0, gap) = geometry(e);
+    let y0 = grid_top(e);
+    let corner = (cell / 10).max(1);
     for i in 0..4i32 {
-        let (cx, cy) = (x0 + (i % 2) * (cell + gap), x0 + (i / 2) * (cell + gap));
+        let (cx, cy) = (x0 + (i % 2) * (cell + gap), y0 + (i / 2) * (cell + gap));
         let pic = cells.get(i as usize);
         for dy in 0..cell { for dx in 0..cell {
             let px = match pic {
@@ -132,9 +174,16 @@ pub fn compose(cells: &[Cell], edge: i32) -> Vec<u32> {
                     argb(255, ((r + under).round() as u32).min(255), ((g + under).round() as u32).min(255), ((b + under).round() as u32).min(255))
                 }
             };
-            out[((cy + dy) * e + cx + dx) as usize] = px;
+            let at = ((cy + dy) * e + cx + dx) as usize;
+            out[at] = over(out[at], px, round_cover(cx + dx, cy + dy, cx, cy, cx + cell, cy + cell, corner));
         } }
     }
+    let light = (e / 48).max(1);
+    for y in flap_top..(e - m) { for x in m..(e - m) {
+        let cover = round_cover(x, y, m, flap_top, e - m, e - m, r);
+        let i = (y * e + x) as usize;
+        out[i] = over(out[i], if y < flap_top + light { FRONT_LIGHT } else { FRONT }, cover);
+    } }
     out
 }
 
@@ -182,8 +231,12 @@ mod tests {
     fn the_grid_fits_inside_the_tile_for_every_thumbnail_size() {
         for edge in [48, 64, 96, 128, 192, 256] {
             let (cell, x0, gap) = geometry(edge);
+            let y0 = grid_top(edge);
             assert!(cell >= 1 && gap >= 2 && x0 >= 0, "edge {edge}");
             assert!(x0 + 2 * cell + gap <= edge, "edge {edge}: the second column leaves the tile");
+            assert!(y0 + 2 * cell + gap <= edge, "edge {edge}: the second row leaves the tile");
+            let (_, _, flap_top, _) = frame(edge);
+            assert!(y0 + cell + gap + cell / 2 < flap_top, "edge {edge}: the front flap hides the middle of the lower pictures");
         }
     }
 
@@ -194,22 +247,39 @@ mod tests {
         let edge = 96;
         let px = compose(&cells, edge);
         let (cell, x0, gap) = geometry(edge);
+        let y0 = grid_top(edge);
         for (i, want) in colours.iter().enumerate() {
-            let (cx, cy) = (x0 + (i as i32 % 2) * (cell + gap) + cell / 2, x0 + (i as i32 / 2) * (cell + gap) + cell / 2);
+            let (cx, cy) = (x0 + (i as i32 % 2) * (cell + gap) + cell / 2, y0 + (i as i32 / 2) * (cell + gap) + cell / 2);
             assert_eq!(px[(cy * edge + cx) as usize], *want, "cell {i}");
         }
-        assert_eq!(px[0] >> 24, 0, "the rounded corner of the card shows what is behind");
-        assert_eq!(px[((x0 + cell / 2) * edge + x0 + cell + gap / 2) as usize], PLATE, "the gap between two cells is the card");
+        assert_eq!(px[0] >> 24, 0, "the corner of the tile shows what is behind");
+        assert_eq!(px[((y0 + cell / 2) * edge + x0 + cell + gap / 2) as usize], BACK, "the gap between two cells is the back of the folder");
     }
 
     #[test]
-    fn a_missing_picture_leaves_a_soft_empty_cell() {
+    fn the_folder_is_solid_yellow_around_the_pictures() {
+        let edge = 96;
+        let px = compose(&[solid(10, 10, 0xFF11_2233)], edge);
+        let (m, back_top, flap_top, _) = frame(edge);
+        let at = |x: i32, y: i32| px[(y * edge + x) as usize];
+        assert_eq!(at(m + 6, m + 2), BACK, "the tab");
+        assert_eq!(at(edge - m - 6, back_top + 8), BACK, "the back panel beside the pictures");
+        assert_eq!(at(edge / 2, edge - m - 5), FRONT, "the front flap");
+        assert_eq!(at(edge / 2, flap_top), FRONT_LIGHT, "the light edge of the flap");
+        assert_eq!(at(edge - m - 4, m + 1) >> 24, 0, "beside the tab nothing is drawn");
+        let opaque = px.iter().filter(|p| **p >> 24 == 0xFF).count();
+        assert!(opaque * 100 / px.len() > 60, "most of the tile is solid folder, not a faint card");
+    }
+
+    #[test]
+    fn a_missing_picture_leaves_a_pale_empty_cell() {
         let edge = 96;
         let px = compose(&[solid(10, 10, 0xFF11_2233)], edge);
         let (cell, x0, gap) = geometry(edge);
-        let last = ((x0 + cell + gap + cell / 2) * edge + x0 + cell + gap + cell / 2) as usize;
+        let y0 = grid_top(edge);
+        let last = ((y0 + cell + gap + cell / 2) * edge + x0 + cell + gap + cell / 2) as usize;
         assert_eq!(px[last], EMPTY);
-        let first = ((x0 + cell / 2) * edge + x0 + cell / 2) as usize;
+        let first = ((y0 + cell / 2) * edge + x0 + cell / 2) as usize;
         assert_eq!(px[first], 0xFF11_2233);
     }
 
@@ -223,8 +293,9 @@ mod tests {
         let edge = 96;
         let out = compose(&[cell], edge);
         let (c, x0, _) = geometry(edge);
-        for (dx, dy) in [(2, 2), (c / 2, c / 2), (c - 3, c - 3)] {
-            assert_eq!(out[((x0 + dy) * edge + x0 + dx) as usize], 0xFF00_FF00);
+        let y0 = grid_top(edge);
+        for (dx, dy) in [(c / 4, c / 4), (c / 2, c / 2), (c * 3 / 4, c * 3 / 4)] {
+            assert_eq!(out[((y0 + dy) * edge + x0 + dx) as usize], 0xFF00_FF00);
         }
     }
 
@@ -241,7 +312,7 @@ mod tests {
         let c = Cell::new(4, 4, vec![0x0000_0000 | 1 << 24; 16]).unwrap(); // alpha 1, black
         let px = compose(&[c], 96);
         let (cell, x0, _) = geometry(96);
-        let got = px[((x0 + cell / 2) * 96 + x0 + cell / 2) as usize];
+        let got = px[((grid_top(96) + cell / 2) * 96 + x0 + cell / 2) as usize];
         assert_eq!(got >> 24, 0xFF);
         assert!(((got >> 8) & 255) >= BACKDROP - 2, "almost fully see-through: the backdrop shows");
     }
